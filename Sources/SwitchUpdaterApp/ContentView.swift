@@ -1,0 +1,1592 @@
+import SwiftUI
+import SwitchUpdaterCore
+import UniformTypeIdentifiers
+
+struct ContentView: View {
+    @ObservedObject var viewModel: AppViewModel
+
+    var body: some View {
+        NavigationSplitView {
+            SidebarView(viewModel: viewModel)
+                .navigationSplitViewColumnWidth(min: 230, ideal: 260, max: 320)
+        } detail: {
+            DetailContainerView(viewModel: viewModel)
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    Task { await viewModel.refreshVolumes() }
+                } label: {
+                    Label("刷新磁盘", systemImage: "arrow.clockwise")
+                }
+                .help("手动重新扫描已挂载的 Switch SD 卡（后台也会持续自动检测）")
+
+                if let vol = viewModel.selectedVolume, !vol.isCustomFolder {
+                    Button {
+                        viewModel.ejectSelectedVolume()
+                    } label: {
+                        Label("安全推出", systemImage: "eject")
+                    }
+                    .disabled(viewModel.isBusy)
+                    .help("刷新缓存并安全推出 SD 卡")
+                }
+            }
+        }
+        .sheet(isPresented: $viewModel.showPlanSheet) {
+            if let plan = viewModel.pendingPlan {
+                UpdatePlanConfirmationSheet(
+                    plan: plan,
+                    onConfirm: { viewModel.confirmAndExecutePlan() },
+                    onCancel: { viewModel.cancelPendingPlan() }
+                )
+            }
+        }
+        .sheet(isPresented: $viewModel.showAddSourceSheet) {
+            AddPackSourceSheet(
+                onSave: { newSource in
+                    viewModel.addCustomPackSource(newSource)
+                    viewModel.showAddSourceSheet = false
+                },
+                onCancel: {
+                    viewModel.showAddSourceSheet = false
+                }
+            )
+        }
+        .sheet(isPresented: $viewModel.showSourceGuideSheet) {
+            SourceGuideSheet(
+                configPath: viewModel.sourcesConfigPath,
+                guideText: viewModel.sourcesGuideText,
+                onOpenConfig: { viewModel.openSourcesConfigInFinder() },
+                onClose: { viewModel.showSourceGuideSheet = false }
+            )
+        }
+        .sheet(isPresented: $viewModel.showNewMtpFolderSheet) {
+            TextInputSheet(
+                title: "新建 MTP 文件夹",
+                label: "文件夹名称",
+                initialValue: "",
+                confirmTitle: "创建",
+                onConfirm: { name in
+                    viewModel.showNewMtpFolderSheet = false
+                    viewModel.createMtpFolder(name: name)
+                },
+                onCancel: {
+                    viewModel.showNewMtpFolderSheet = false
+                }
+            )
+        }
+        .sheet(item: $viewModel.renameTargetEntry) { entry in
+            TextInputSheet(
+                title: "重命名项目",
+                label: "新名称",
+                initialValue: entry.name,
+                confirmTitle: "保存",
+                onConfirm: { newName in
+                    viewModel.renameTargetEntry = nil
+                    viewModel.renameMtpEntry(entry, newName: newName)
+                },
+                onCancel: {
+                    viewModel.renameTargetEntry = nil
+                }
+            )
+        }
+        .alert("操作失败", isPresented: Binding(
+            get: { viewModel.errorMessage != nil },
+            set: { if !$0 { viewModel.errorMessage = nil } }
+        )) {
+            Button("确定", role: .cancel) {
+                viewModel.errorMessage = nil
+            }
+        } message: {
+            Text(viewModel.errorMessage ?? "")
+        }
+    }
+}
+
+private struct SidebarView: View {
+    @ObservedObject var viewModel: AppViewModel
+
+    var body: some View {
+        List(selection: $viewModel.selectedTab) {
+            Section("功能") {
+                ForEach(SidebarTab.allCases) { tab in
+                    Label(tab.rawValue, systemImage: tab.symbolName)
+                        .tag(tab)
+                }
+            }
+
+            Section {
+                if viewModel.volumes.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("正在持续检测 SD 卡连接...")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Text("无需反复点击刷新")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    ForEach(viewModel.volumes) { volume in
+                        VolumeSidebarRow(
+                            volume: volume,
+                            isSelected: volume.id == viewModel.selectedVolumeID
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            viewModel.selectVolume(id: volume.id)
+                        }
+                    }
+                }
+
+                Button {
+                    viewModel.chooseCustomSDDirectory()
+                } label: {
+                    Label("选择其他目录...", systemImage: "folder.badge.plus")
+                }
+                .buttonStyle(.link)
+                .font(.callout)
+            } header: {
+                HStack {
+                    Text("目标 SD 卡")
+                    Spacer()
+                    Button {
+                        Task { await viewModel.refreshVolumes() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .help("立即刷新列表")
+                }
+            }
+        }
+        .listStyle(.sidebar)
+    }
+}
+
+private struct VolumeSidebarRow: View {
+    let volume: SDVolumeInfo
+    let isSelected: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: volume.isCustomFolder ? "folder.fill" : "sdcard.fill")
+                    .foregroundStyle(isSelected ? Color.accentColor : (volume.isLikelySwitchSD ? Color.green : Color.secondary))
+                    .font(.title3)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(volume.name)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Text(volume.filesystem)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+
+            if volume.totalCapacityBytes > 0 {
+                ProgressView(value: volume.usedRatio)
+                    .progressViewStyle(.linear)
+                    .tint(volume.usedRatio > 0.9 ? .orange : .accentColor)
+
+                Text("可用 \(formatBytes(volume.availableCapacityBytes)) / 共 \(formatBytes(volume.totalCapacityBytes))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            if volume.isLikelySwitchSD {
+                HStack(spacing: 4) {
+                    if volume.hasEmuMMC {
+                        BadgePill(text: "emuMMC", color: .blue)
+                    }
+                    if volume.hasNintendo {
+                        BadgePill(text: "Nintendo", color: .purple)
+                    }
+                    if volume.hasAtmosphere {
+                        BadgePill(text: "大气层", color: .green)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
+        )
+    }
+}
+
+private struct DetailContainerView: View {
+    @ObservedObject var viewModel: AppViewModel
+
+    var body: some View {
+        switch viewModel.selectedTab {
+        case .update:
+            UpdateDetailView(viewModel: viewModel)
+        case .mtp:
+            MtpTransferDetailView(viewModel: viewModel)
+        case .cleaner:
+            CleanerDetailView(viewModel: viewModel)
+        case .logs:
+            LogsDetailView(viewModel: viewModel)
+        }
+    }
+}
+
+private struct ConnectionGuideBox: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("请使用任意一种方法将 Switch 的储存卡连接至电脑：")
+                .font(.callout.weight(.semibold))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("方法一：通过 Hekate USB 工具挂载（免拆卡）")
+                    .font(.callout.weight(.medium))
+                Text("1、Switch 关机后，在按下【电源键】开机时，立马长按【音量减】不松手，直至进入 Hekate 界面；\n2、使用数据线连接 Switch 和电脑；\n3、依次点击 Hekate 界面的【工具 (Tools)】--【USB工具 (USB Tools)】--【SD卡 (SD Card)】；\n4、此时你的电脑即可识别到 Switch 的储存卡。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("方法二：读卡器直插")
+                    .font(.callout.weight(.medium))
+                Text("拔出 Switch 储存卡，直接使用读卡器将其连接至电脑。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("方法三：特斯拉菜单快捷挂载")
+                    .font(.callout.weight(.medium))
+                Text("若你的特斯拉菜单自带重启/挂载到 Hekate SD 卡功能，可直接挂载并连接 Switch 和电脑。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Label("程序持续检测连接，无需反复点击刷新。", systemImage: "dot.radiowaves.left.and.right")
+                .font(.caption)
+                .foregroundStyle(.blue)
+                .padding(.top, 2)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+private struct UpdateDetailView: View {
+    @ObservedObject var viewModel: AppViewModel
+
+    var body: some View {
+        Form {
+            targetSection
+            sourceSection
+            preserveSection
+            macHygieneSection
+
+            if viewModel.isBusy {
+                Section("执行进度") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ProgressView(value: viewModel.progressValue)
+                        Text(viewModel.statusText)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+
+            if let success = viewModel.lastSuccessMessage {
+                Section("完成提示") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(success, systemImage: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+                            .font(.callout)
+                        Text("若开机后仍有文件夹识别异常，可先进入 Hekate → Tools → Arch bit • RCM • Touch → Fix Archive Bit。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+
+            Section {
+                HStack {
+                    Text(viewModel.statusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        viewModel.prepareAndShowUpdatePlan()
+                    } label: {
+                        Label("预览变更并开始更新", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(!viewModel.canPreparePlan)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("更新大气层")
+    }
+
+    @ViewBuilder
+    private var targetSection: some View {
+        Section("目标 SD 卡") {
+            if let vol = viewModel.selectedVolume {
+                LabeledContent("当前卷名称") {
+                    HStack(spacing: 6) {
+                        Text(vol.name).fontWeight(.medium)
+                        if vol.isLikelySwitchSD {
+                            BadgePill(text: "已识别 Switch 卡", color: .green)
+                        }
+                    }
+                }
+                LabeledContent("挂载路径") {
+                    Text(vol.url.path)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                LabeledContent("文件系统") {
+                    HStack(spacing: 6) {
+                        Text(vol.filesystem)
+                        if !vol.isSupportedSwitchFilesystem && !vol.isCustomFolder {
+                            BadgePill(text: "建议使用 FAT32 / exFAT", color: .orange)
+                        }
+                    }
+                }
+
+                if vol.hasSwitchVolumeNameConflict {
+                    Label(
+                        "注意：你的 SD 卡卷标名为 \"SWITCH\"，与根目录 /switch 文件夹同名，部分自制软件在 Mac 下可能受影响，建议以后改名为 SWITCH_SD。",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .foregroundStyle(.orange)
+                    .font(.callout)
+                }
+
+                DisclosureGroup("查看如何连接 Switch 储存卡（三种方法）") {
+                    ConnectionGuideBox()
+                }
+            } else {
+                HStack {
+                    Label("等待连接 Switch SD 卡...", systemImage: "sdcard")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("手动选择目录...") {
+                        viewModel.chooseCustomSDDirectory()
+                    }
+                }
+
+                ConnectionGuideBox()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var sourceSection: some View {
+        Section("更新包来源") {
+            Picker("来源方式", selection: $viewModel.sourceMode) {
+                ForEach(UpdateSourceMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            switch viewModel.sourceMode {
+            case .onlinePack:
+                onlinePackControls
+            case .localPackage:
+                localSourceControls
+            case .githubOfficial:
+                githubSourceControls
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var onlinePackControls: some View {
+        HStack {
+            Text("内置中文及常用整合包（支持自定义扩充）")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button {
+                viewModel.showSourceGuideSheet = true
+            } label: {
+                Label("如何新增来源", systemImage: "questionmark.circle")
+            }
+            .buttonStyle(.link)
+            .font(.caption)
+
+            Menu("管理配置") {
+                Button("打开 sources.json 所在目录") {
+                    viewModel.openSourcesConfigInFinder()
+                }
+                Button("重新从磁盘加载配置") {
+                    viewModel.reloadSourcesFromDisk()
+                }
+                Divider()
+                Button("恢复默认内置来源") {
+                    viewModel.restoreBuiltInSources()
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            Button {
+                viewModel.showAddSourceSheet = true
+            } label: {
+                Label("新增来源", systemImage: "plus")
+            }
+        }
+
+        ForEach(viewModel.packSources) { source in
+            let isSelected = source.id == viewModel.selectedPackSourceID
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .padding(.top, 2)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(source.name)
+                            .fontWeight(isSelected ? .semibold : .regular)
+                        BadgePill(
+                            text: source.languageTag,
+                            color: source.languageTag.contains("中文") ? .green : .blue
+                        )
+                        if !source.isBuiltIn {
+                            BadgePill(text: "自定义", color: .purple)
+                        }
+                    }
+                    Text(source.description)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if source.kind == .githubRelease, let owner = source.owner, let repo = source.repo {
+                        Text("GitHub: \(owner)/\(repo)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    } else if let direct = source.directURL {
+                        Text("直链: \(direct)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer()
+
+                if let home = source.homepageURL, let url = URL(string: home) {
+                    Link(destination: url) {
+                        Image(systemName: "arrow.up.forward.square")
+                    }
+                    .help("打开项目主页")
+                }
+
+                if !source.isBuiltIn {
+                    Button(role: .destructive) {
+                        viewModel.deletePackSource(id: source.id)
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.red)
+                    .help("删除此自定义来源")
+                }
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                viewModel.selectPackSource(id: source.id)
+            }
+        }
+
+        HStack {
+            Text("GitHub 加速前缀（可选）")
+            TextField("留空直连，仅作用于 GitHub 源，例如 https://ghfast.top/", text: $viewModel.githubMirrorPrefix)
+                .textFieldStyle(.roundedBorder)
+        }
+
+        if let selected = viewModel.selectedPackSource, selected.kind == .githubRelease {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let release = viewModel.selectedPackRelease {
+                        Label(
+                            "最新版本：\(release.tagName)（\(release.publishedAt.prefix(10))）",
+                            systemImage: "checkmark.circle.fill"
+                        )
+                        .foregroundStyle(.green)
+                        .font(.callout)
+                    } else {
+                        Text("点击右侧按钮检查该整合包在 GitHub 上的最新版本")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer()
+
+                if viewModel.isFetchingPackRelease {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Button("检查最新版本") {
+                        Task { await viewModel.fetchSelectedPackRelease() }
+                    }
+                }
+            }
+
+            if !viewModel.matchedPackAssets.isEmpty {
+                Picker("选择压缩包文件", selection: Binding(
+                    get: { viewModel.selectedAssetID ?? viewModel.matchedPackAssets.first?.id ?? 0 },
+                    set: { viewModel.selectedAssetID = $0 }
+                )) {
+                    ForEach(viewModel.matchedPackAssets) { asset in
+                        Text("\(asset.name)（\(formatBytes(asset.size))）").tag(asset.id)
+                    }
+                }
+            }
+        } else if let selected = viewModel.selectedPackSource, selected.kind == .directArchiveURL {
+            Label("该来源使用国内高速直链下载，点击下方「预览变更并开始更新」即可拉取部署。", systemImage: "link.circle.fill")
+                .font(.callout)
+                .foregroundStyle(.blue)
+        }
+    }
+
+    @ViewBuilder
+    private var localSourceControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: "archivebox.fill")
+                    .font(.title2)
+                    .foregroundStyle(viewModel.isDropTargeted ? Color.accentColor : Color.secondary)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    if let source = viewModel.localSourceURL {
+                        Text(source.lastPathComponent)
+                            .fontWeight(.medium)
+                        Text(source.path)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text("拖入大气层整合包（.zip / .7z / .rar 或已解压文件夹）")
+                            .fontWeight(.medium)
+                        Text("自动剥离外层套娃文件夹，并清除包内 ._* / .DS_Store")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer()
+
+                if viewModel.isPreparingLocalPackage {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Button("选择文件/文件夹...") {
+                        viewModel.chooseLocalPackage()
+                    }
+                }
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        viewModel.isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.3),
+                        style: StrokeStyle(lineWidth: 1.5, dash: [5])
+                    )
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(viewModel.isDropTargeted ? Color.accentColor.opacity(0.08) : Color.clear)
+                    )
+            )
+            .onDrop(of: [.fileURL], isTargeted: $viewModel.isDropTargeted) { providers in
+                guard let provider = providers.first else { return false }
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    guard let data = item as? Data,
+                          let url = URL(dataRepresentation: data, relativeTo: nil)
+                    else { return }
+                    Task { @MainActor in
+                        viewModel.loadLocalPackage(from: url)
+                    }
+                }
+                return true
+            }
+
+            if !viewModel.stagedPreviewItems.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("已识别根目录内容：\(viewModel.stagedPreviewItems.joined(separator: "、"))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private var githubSourceControls: some View {
+        Toggle("包含 Atmosphère Pre-release 预发布版", isOn: $viewModel.includePreReleases)
+
+        Toggle("自动将 Hekate 主程序复制为根目录 payload.bin（硬破芯片机推荐）", isOn: $viewModel.copyHekateAsPayloadBin)
+
+        HStack {
+            Text("GitHub 加速前缀（可选）")
+            TextField("留空则直连 GitHub，例如 https://ghfast.top/", text: $viewModel.githubMirrorPrefix)
+                .textFieldStyle(.roundedBorder)
+        }
+
+        HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                if let atmo = viewModel.atmosphereRelease, let hekate = viewModel.hekateRelease {
+                    Label("Atmosphère: \(atmo.tagName)（\(atmo.isPreRelease ? "预发布" : "正式版")）", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .font(.callout)
+                    Label("Hekate: \(hekate.tagName)", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .font(.callout)
+                } else {
+                    Text("点击右侧按钮拉取 GitHub 官方最新版 Atmosphère 与 Hekate")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer()
+
+            if viewModel.isFetchingReleases {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Button("拉取最新版本") {
+                    Task { await viewModel.fetchOfficialReleases() }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var preserveSection: some View {
+        Section {
+            if viewModel.preserveItems.isEmpty {
+                Text("连接目标 SD 卡后，将自动列出根目录内容供勾选保留项。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(viewModel.preserveItems) { item in
+                    HStack(spacing: 10) {
+                        if item.isCoreProtected {
+                            Image(systemName: "lock.fill")
+                                .foregroundStyle(.orange)
+                                .frame(width: 18)
+                        } else {
+                            Toggle("", isOn: Binding(
+                                get: { item.isSelected },
+                                set: { viewModel.togglePreserveItem(id: item.id, isSelected: $0) }
+                            ))
+                            .labelsHidden()
+                            .frame(width: 18)
+                        }
+
+                        Image(systemName: item.isDirectory ? "folder.fill" : "doc.fill")
+                            .foregroundStyle(item.isCoreProtected ? .blue : .secondary)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(item.name)
+                                .fontWeight(item.isCoreProtected ? .semibold : .regular)
+                            if let note = item.note {
+                                Text(note)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Spacer()
+
+                        Text(item.isSelected ? "保留" : "将被新包替换/清理")
+                            .font(.caption)
+                            .foregroundStyle(item.isSelected ? .green : .secondary)
+                    }
+                }
+            }
+
+            Toggle("保留原有 bootloader/hekate_ipl.ini（官方纯净版推荐开启，整合包建议关闭）", isOn: $viewModel.preserveHekateIPLConfig)
+            Toggle("保留原有 atmosphere/hosts（保留屏蔽任天堂服务器配置）", isOn: $viewModel.preserveAtmosphereHosts)
+        } header: {
+            Text("保留目录与子配置策略")
+        } footer: {
+            Text("emuMMC 与 Nintendo 始终强制锁定保留；JKSV 为手动导出的游戏存档备份、warmboot_mariko 为休眠唤醒缓存均建议保留；themes 主题素材库可按需关闭。")
+        }
+    }
+
+    @ViewBuilder
+    private var macHygieneSection: some View {
+        Section("macOS 防踩坑处理") {
+            Toggle("写入后自动清理全卡 ._* / .DS_Store 隐藏垃圾文件", isOn: $viewModel.cleanJunkAfterDeploy)
+            Toggle("清除新写入 CFW 目录的 macOS 扩展属性（xattr）", isOn: $viewModel.stripExtendedAttributes)
+                .disabled(!viewModel.cleanJunkAfterDeploy)
+            Toggle("更新完成后自动安全推出 SD 卡", isOn: $viewModel.autoEjectAfterDeploy)
+                .disabled(viewModel.selectedVolume?.isCustomFolder ?? true)
+        }
+    }
+}
+
+private struct MtpTransferDetailView: View {
+    @ObservedObject var viewModel: AppViewModel
+
+    var body: some View {
+        Form {
+            connectionSection
+            if viewModel.mtpDevice != nil {
+                storageAndPathSection
+                fileBrowserSection
+            }
+            transferQueueSection
+        }
+        .formStyle(.grouped)
+        .navigationTitle("DBI / MTP 传输")
+    }
+
+    @ViewBuilder
+    private var connectionSection: some View {
+        Section("MTP 设备连接与 USB 冲突检测") {
+            HStack(spacing: 12) {
+                Image(systemName: viewModel.mtpDevice != nil ? "cable.connector.horizontal" : "cable.connector.slash")
+                    .font(.title2)
+                    .foregroundStyle(viewModel.mtpDevice != nil ? .green : .secondary)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(viewModel.mtpDevice?.displayTitle ?? "未连接 MTP 设备")
+                        .font(.headline)
+                    Text(viewModel.mtpStatusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                if viewModel.isMtpConnecting {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if viewModel.mtpDevice != nil {
+                    Button("断开并释放 USB") {
+                        viewModel.disconnectMtp()
+                    }
+                    .disabled(viewModel.isMtpTransferring)
+                } else {
+                    Button("连接 Switch / MTP") {
+                        viewModel.connectMtp()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+
+            HStack {
+                if viewModel.usbConflicts.isEmpty {
+                    Label("未发现抢占 USB 接口的常见后台进程（PTPCamera / 网盘等）", systemImage: "checkmark.shield.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                } else {
+                    Label(
+                        "检测到可能抢占 USB 的进程：\(viewModel.usbConflicts.map(\.displayName).joined(separator: "、"))",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                }
+
+                Spacer()
+
+                Button("重新检测") {
+                    Task { await viewModel.scanUSBConflicts() }
+                }
+                .font(.caption)
+
+                if !viewModel.usbConflicts.isEmpty {
+                    Button("一键释放占用") {
+                        viewModel.releaseUSBConflicts()
+                    }
+                    .font(.caption)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var storageAndPathSection: some View {
+        Section("存储分区与 DBI 虚拟目录") {
+            Picker("目标存储", selection: Binding(
+                get: { viewModel.selectedMtpStorageID ?? viewModel.mtpStorages.first?.id ?? 0 },
+                set: { viewModel.selectMtpStorage(id: $0) }
+            )) {
+                ForEach(viewModel.mtpStorages) { storage in
+                    Text(storageLabel(storage)).tag(storage.id)
+                }
+            }
+
+            if let activeStorage = viewModel.selectedMtpStorage, activeStorage.isDBIVirtualInstallStorage {
+                Label(
+                    "已识别为 Switch DBI 虚拟安装目录：可直接拖入 .nsp / .nsz / .xci / .xcz（支持 >4GB 大文件流式发送），已自动过滤 .DS_Store 与 ._* 隐藏文件，并禁用预读探测。",
+                    systemImage: "bolt.shield.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.blue)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    viewModel.navigateMtpUp()
+                } label: {
+                    Label("上级", systemImage: "chevron.left")
+                }
+                .disabled(viewModel.mtpCurrentPath == "/" || viewModel.isMtpListing)
+
+                Text(viewModel.mtpCurrentPath)
+                    .font(.callout.monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.head)
+
+                Spacer()
+
+                if viewModel.isMtpListing {
+                    ProgressView().controlSize(.small)
+                }
+
+                Button {
+                    Task { await viewModel.refreshMtpDirectory() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .help("刷新当前目录")
+
+                Button {
+                    viewModel.showNewMtpFolderSheet = true
+                } label: {
+                    Label("新建文件夹", systemImage: "folder.badge.plus")
+                }
+                .disabled(viewModel.isMtpTransferring || (viewModel.selectedMtpStorage?.isDBIVirtualInstallStorage ?? false))
+
+                Button {
+                    viewModel.chooseLocalFilesForMtpUpload()
+                } label: {
+                    Label("上传文件...", systemImage: "arrow.up.doc")
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var fileBrowserSection: some View {
+        Section("文件列表与拖拽上传区（基于 go-mtpx + libusb）") {
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.up.to.line.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(viewModel.mtpDropTargeted ? Color.accentColor : Color.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("拖拽本地文件或文件夹到此处即可加入传输队列")
+                            .font(.callout.weight(.medium))
+                        Text("支持大文件（>4GB）流式传输，自动屏蔽 Mac 隐藏文件（.DS_Store / ._*）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            viewModel.mtpDropTargeted ? Color.accentColor : Color.secondary.opacity(0.3),
+                            style: StrokeStyle(lineWidth: 1.5, dash: [5])
+                        )
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(viewModel.mtpDropTargeted ? Color.accentColor.opacity(0.08) : Color.clear)
+                        )
+                )
+                .onDrop(of: [.fileURL], isTargeted: $viewModel.mtpDropTargeted) { providers in
+                    var collected: [URL] = []
+                    let group = DispatchGroup()
+                    for provider in providers {
+                        group.enter()
+                        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                            defer { group.leave() }
+                            if let data = item as? Data,
+                               let url = URL(dataRepresentation: data, relativeTo: nil) {
+                                collected.append(url)
+                            }
+                        }
+                    }
+                    group.notify(queue: .main) {
+                        if !collected.isEmpty {
+                            viewModel.enqueueMtpUploads(urls: collected)
+                        }
+                    }
+                    return true
+                }
+
+                if viewModel.mtpEntries.isEmpty {
+                    Text(viewModel.isMtpListing ? "正在读取目录..." : "当前目录为空（或这是等待拖入安装包安装的 DBI 虚拟目录）")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 12)
+                } else {
+                    ForEach(viewModel.mtpEntries) { entry in
+                        HStack(spacing: 10) {
+                            Image(systemName: entry.isDir ? "folder.fill" : "doc.fill")
+                                .foregroundStyle(entry.isDir ? Color.accentColor : Color.secondary)
+                                .frame(width: 18)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(entry.name)
+                                    .fontWeight(entry.isDir ? .medium : .regular)
+                                if !entry.isDir {
+                                    Text(formatBytes(entry.size))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+
+                            Spacer()
+
+                            if entry.isDir {
+                                Button("打开") {
+                                    viewModel.navigateMtp(to: entry)
+                                }
+                                .buttonStyle(.link)
+                            }
+
+                            Button {
+                                viewModel.downloadMtpEntry(entry)
+                            } label: {
+                                Image(systemName: "arrow.down.circle")
+                            }
+                            .buttonStyle(.plain)
+                            .help("下载到 Mac")
+
+                            Button {
+                                viewModel.renameTargetEntry = entry
+                            } label: {
+                                Image(systemName: "pencil")
+                            }
+                            .buttonStyle(.plain)
+                            .help("重命名")
+
+                            Button(role: .destructive) {
+                                viewModel.deleteMtpEntry(entry)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.red)
+                            .help("删除")
+                        }
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            if entry.isDir {
+                                viewModel.navigateMtp(to: entry)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var transferQueueSection: some View {
+        Section("传输队列与实时进度") {
+            if let prog = viewModel.mtpActiveProgress {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(prog.fileName.isEmpty ? "正在传输..." : prog.fileName)
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        Text(String(format: "%.1f%% · %.1f MB/s", prog.percent, prog.speedMBps))
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: min(100, max(0, prog.percent)), total: 100)
+                    HStack {
+                        Text("已传 \(formatBytes(prog.sentBytes)) / 共 \(formatBytes(prog.totalBytes))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("取消传输（重置 DBI 状态）", role: .destructive) {
+                            viewModel.cancelActiveMtpTransfer()
+                        }
+                        .font(.caption)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            if viewModel.mtpQueue.isEmpty {
+                Text("暂无传输任务")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                HStack {
+                    Text("队列共 \(viewModel.mtpQueue.count) 项")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("清除已结束记录") {
+                        viewModel.clearFinishedMtpTasks()
+                    }
+                    .font(.caption)
+                    .disabled(viewModel.isMtpTransferring)
+                }
+
+                ForEach(viewModel.mtpQueue) { item in
+                    HStack(spacing: 8) {
+                        BadgePill(
+                            text: item.kind.rawValue,
+                            color: item.kind == .upload ? .blue : .purple
+                        )
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(item.title)
+                                .font(.callout)
+                            if let err = item.errorMessage {
+                                Text(err)
+                                    .font(.caption2)
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                        Spacer()
+                        Text(item.status.rawValue)
+                            .font(.caption)
+                            .foregroundStyle(statusColor(for: item.status))
+                    }
+                }
+            }
+        }
+    }
+
+    private func storageLabel(_ storage: MtpStorageItem) -> String {
+        if storage.maxCapacity > 0 {
+            return "\(storage.displayName)（可用 \(formatBytes(Int64(storage.freeSpaceInBytes)))）"
+        }
+        return storage.displayName
+    }
+
+    private func statusColor(for status: MtpTransferTaskItem.Status) -> Color {
+        switch status {
+        case .pending: return .secondary
+        case .running: return .blue
+        case .completed: return .green
+        case .cancelled: return .orange
+        case .failed: return .red
+        }
+    }
+}
+
+private final class TextInputDraft: ObservableObject {
+    @Published var text: String
+    init(initialValue: String) {
+        self.text = initialValue
+    }
+}
+
+private struct TextInputSheet: View {
+    let title: String
+    let label: String
+    let confirmTitle: String
+    let onConfirm: (String) -> Void
+    let onCancel: () -> Void
+    @ObservedObject private var draft: TextInputDraft
+
+    init(
+        title: String,
+        label: String,
+        initialValue: String,
+        confirmTitle: String,
+        onConfirm: @escaping (String) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.title = title
+        self.label = label
+        self.confirmTitle = confirmTitle
+        self.onConfirm = onConfirm
+        self.onCancel = onCancel
+        self.draft = TextInputDraft(initialValue: initialValue)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title)
+                .font(.title3.bold())
+            TextField(label, text: $draft.text)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel, action: onCancel)
+                Button(confirmTitle) {
+                    onConfirm(draft.text)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+}
+
+private final class AddSourceDraft: ObservableObject {
+    @Published var name = ""
+    @Published var description = ""
+    @Published var languageTag = "中文"
+    @Published var kind: PackSourceKind = .githubRelease
+    @Published var repoInput = ""
+    @Published var assetKeyword = ""
+    @Published var directURL = ""
+    @Published var homepageURL = ""
+    @Published var includePreReleases = true
+
+    var parsedOwnerRepo: (owner: String, repo: String)? {
+        let trimmed = repoInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "https://github.com/", with: "")
+            .replacingOccurrences(of: "http://github.com/", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let parts = trimmed.split(separator: "/").map(String.init)
+        guard parts.count >= 2 else { return nil }
+        return (parts[0], parts[1])
+    }
+
+    var isValid: Bool {
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        switch kind {
+        case .githubRelease:
+            return parsedOwnerRepo != nil
+        case .directArchiveURL:
+            let trimmed = directURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            return URL(string: trimmed) != nil && !trimmed.isEmpty
+        }
+    }
+
+    func buildDefinition() -> PackSourceDefinition {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let slug = trimmedName
+            .lowercased()
+            .replacingOccurrences(of: " ", with: "-")
+            .filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        let id = "custom-\(slug.isEmpty ? "pack" : slug)-\(Int(Date().timeIntervalSince1970))"
+
+        switch kind {
+        case .githubRelease:
+            let pair = parsedOwnerRepo!
+            let defaultHome = "https://github.com/\(pair.owner)/\(pair.repo)"
+            let home = homepageURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            return PackSourceDefinition(
+                id: id,
+                name: trimmedName,
+                description: description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "自定义 GitHub 整合包（\(pair.owner)/\(pair.repo)）"
+                    : description.trimmingCharacters(in: .whitespacesAndNewlines),
+                languageTag: languageTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "自定义" : languageTag,
+                kind: .githubRelease,
+                owner: pair.owner,
+                repo: pair.repo,
+                assetKeyword: assetKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : assetKeyword.trimmingCharacters(in: .whitespacesAndNewlines),
+                directURL: nil,
+                homepageURL: home.isEmpty ? defaultHome : home,
+                includePreReleases: includePreReleases,
+                isBuiltIn: false
+            )
+        case .directArchiveURL:
+            let urlText = directURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let home = homepageURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            return PackSourceDefinition(
+                id: id,
+                name: trimmedName,
+                description: description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "自定义直链整合包"
+                    : description.trimmingCharacters(in: .whitespacesAndNewlines),
+                languageTag: languageTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "自定义" : languageTag,
+                kind: .directArchiveURL,
+                owner: nil,
+                repo: nil,
+                assetKeyword: nil,
+                directURL: urlText,
+                homepageURL: home.isEmpty ? nil : home,
+                includePreReleases: false,
+                isBuiltIn: false
+            )
+        }
+    }
+}
+
+private struct AddPackSourceSheet: View {
+    @ObservedObject private var draft = AddSourceDraft()
+    let onSave: (PackSourceDefinition) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("新增整合包来源")
+                .font(.title3.bold())
+
+            Form {
+                TextField("来源名称", text: $draft.name, prompt: Text("例如：我的中文整合包"))
+                TextField("简要说明（可选）", text: $draft.description, prompt: Text("例如：含中文 Hekate + DBI"))
+                TextField("语言标签", text: $draft.languageTag, prompt: Text("中文 / 英文"))
+
+                Picker("来源类型", selection: $draft.kind) {
+                    ForEach(PackSourceKind.allCases) { kind in
+                        Text(kind.title).tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if draft.kind == .githubRelease {
+                    TextField(
+                        "GitHub 仓库（owner/repo 或完整网址）",
+                        text: $draft.repoInput,
+                        prompt: Text("例如：rumla3434/Atmosphere-Stable")
+                    )
+                    TextField(
+                        "附件关键字过滤（可选）",
+                        text: $draft.assetKeyword,
+                        prompt: Text("留空自动识别 .zip / .7z，也可填 .zip 或 ldn_mitm")
+                    )
+                    Toggle("包含 Pre-release 预发布版", isOn: $draft.includePreReleases)
+                } else {
+                    TextField(
+                        "压缩包直链（.zip / .7z）",
+                        text: $draft.directURL,
+                        prompt: Text("https://example.com/switch-pack.zip")
+                    )
+                }
+
+                TextField("主页链接（可选）", text: $draft.homepageURL, prompt: Text("https://..."))
+            }
+            .formStyle(.grouped)
+            .frame(height: 360)
+
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel, action: onCancel)
+                Button("保存来源") {
+                    onSave(draft.buildDefinition())
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!draft.isValid)
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+    }
+}
+
+private struct SourceGuideSheet: View {
+    let configPath: String
+    let guideText: String
+    let onOpenConfig: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("如何自行新增整合包来源", systemImage: "doc.text.fill")
+                    .font(.title3.bold())
+                Spacer()
+                Button("在访达中定位 sources.json", action: onOpenConfig)
+            }
+
+            Text("配置文件位置：\(configPath)")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+
+            ScrollView {
+                Text(guideText)
+                    .font(.callout.monospaced())
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.secondary.opacity(0.08))
+            )
+            .frame(height: 340)
+
+            HStack {
+                Spacer()
+                Button("关闭", action: onClose)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(width: 600)
+    }
+}
+
+private struct CleanerDetailView: View {
+    @ObservedObject var viewModel: AppViewModel
+
+    var body: some View {
+        Form {
+            Section("一键清理 Mac 隐藏垃圾（不动游戏和系统）") {
+                if let vol = viewModel.selectedVolume {
+                    LabeledContent("当前目标", value: "\(vol.name) (\(vol.url.path))")
+                } else {
+                    Text("请先连接或选择 Switch SD 卡。")
+                        .foregroundStyle(.secondary)
+                    ConnectionGuideBox()
+                }
+
+                Toggle("同时清除 CFW 目录扩展属性（xattr -cr）", isOn: $viewModel.stripExtendedAttributes)
+
+                HStack {
+                    Button {
+                        viewModel.runStandaloneCleanup()
+                    } label: {
+                        Label("立即清理 ._* 与 .DS_Store", systemImage: "sparkles")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(viewModel.selectedVolume == nil || viewModel.isBusy)
+
+                    if let vol = viewModel.selectedVolume, !vol.isCustomFolder {
+                        Button {
+                            viewModel.ejectSelectedVolume()
+                        } label: {
+                            Label("安全推出 SD 卡", systemImage: "eject")
+                        }
+                        .disabled(viewModel.isBusy)
+                    }
+                }
+
+                if let success = viewModel.lastSuccessMessage {
+                    Label(success, systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .font(.callout)
+                }
+            }
+
+            Section("为什么更新后偶尔还需要 Hekate 修复 Archive Bit？") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("macOS 往 FAT32 / exFAT 分区写文件时，系统底层有时会改变文件夹的 Archive Bit（归档位）标志。而 Switch 的 Horizon OS 与大气层依靠这个标志区分普通目录和拆分数据文件夹。")
+                        .font(.callout)
+                    Text("如果清理完隐藏文件后开机仍提示损坏或黑屏，请按以下步骤处理：")
+                        .font(.callout)
+                        .fontWeight(.medium)
+                    Text("1. 将 SD 卡插回 Switch 并引导进入 Hekate\n2. 点击上方 Tools\n3. 点击右下角 Arch bit • RCM • Touch\n4. 点击 Fix Archive Bit 并等待修复完成")
+                        .font(.callout.monospaced())
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.secondary.opacity(0.08))
+                        )
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("清理与修复")
+    }
+}
+
+private struct LogsDetailView: View {
+    @ObservedObject var viewModel: AppViewModel
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("共 \(viewModel.logs.count) 条记录")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("复制全部") {
+                    viewModel.copyLogsToPasteboard()
+                }
+                Button("清空") {
+                    viewModel.clearLogs()
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            if viewModel.logs.isEmpty {
+                ContentUnavailableView("暂无操作日志", systemImage: "doc.text")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(viewModel.logs) { entry in
+                    HStack(alignment: .top, spacing: 10) {
+                        Text(Self.timeFormatter.string(from: entry.timestamp))
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+
+                        Circle()
+                            .fill(color(for: entry.level))
+                            .frame(width: 8, height: 8)
+                            .padding(.top, 5)
+
+                        Text(entry.message)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+        .navigationTitle("操作日志")
+    }
+
+    private func color(for level: LogEntry.Level) -> Color {
+        switch level {
+        case .info: return .secondary
+        case .success: return .green
+        case .warning: return .orange
+        case .error: return .red
+        }
+    }
+}
+
+private struct UpdatePlanConfirmationSheet: View {
+    let plan: UpdatePlan
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.title)
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("确认本次更新计划")
+                        .font(.title3.bold())
+                    Text("目标：\(plan.targetVolume.name)（\(plan.targetVolume.url.path)）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    PlanGroupBox(
+                        title: "锁定保留的目录/文件（不动）",
+                        items: plan.itemsToPreserve,
+                        emptyText: "无",
+                        color: .green
+                    )
+
+                    if !plan.preservedSubConfigs.isEmpty {
+                        PlanGroupBox(
+                            title: "额外备份并恢复的子配置",
+                            items: plan.preservedSubConfigs,
+                            emptyText: "无",
+                            color: .blue
+                        )
+                    }
+
+                    PlanGroupBox(
+                        title: "即将清理的旧文件/目录",
+                        items: plan.itemsToDelete,
+                        emptyText: "无旧文件需要删除",
+                        color: .red
+                    )
+
+                    PlanGroupBox(
+                        title: "即将写入的新整合包内容",
+                        items: plan.itemsToInstall,
+                        emptyText: "无",
+                        color: .accentColor
+                    )
+                }
+            }
+            .frame(maxHeight: 320)
+
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel, action: onCancel)
+                    .keyboardShortcut(.escape)
+                Button("确认并开始更新", action: onConfirm)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+    }
+}
+
+private struct PlanGroupBox: View {
+    let title: String
+    let items: [String]
+    let emptyText: String
+    let color: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.headline)
+                .foregroundStyle(color)
+
+            if items.isEmpty {
+                Text(emptyText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(items.joined(separator: "、"))
+                    .font(.callout)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(color.opacity(0.08))
+        )
+    }
+}
+
+private struct BadgePill: View {
+    let text: String
+    let color: Color
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(color.opacity(0.16)))
+            .foregroundStyle(color)
+    }
+}
+
+private func formatBytes(_ bytes: Int64) -> String {
+    let formatter = ByteCountFormatter()
+    formatter.countStyle = .file
+    return formatter.string(fromByteCount: bytes)
+}

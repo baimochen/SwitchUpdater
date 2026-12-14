@@ -1,0 +1,1018 @@
+import AppKit
+import Foundation
+import SwitchUpdaterCore
+
+enum SidebarTab: String, CaseIterable, Identifiable {
+    case update = "一键更新"
+    case mtp = "DBI / MTP 传输"
+    case cleaner = "清理与修复"
+    case logs = "操作日志"
+
+    var id: String { rawValue }
+
+    var symbolName: String {
+        switch self {
+        case .update: return "arrow.triangle.2.circlepath.circle"
+        case .mtp: return "cable.connector"
+        case .cleaner: return "sparkles"
+        case .logs: return "doc.text.magnifyingglass"
+        }
+    }
+}
+
+private final class TempStageCleanup {
+    var url: URL?
+    deinit {
+        if let url {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+}
+
+@MainActor
+final class AppViewModel: ObservableObject {
+    @Published var selectedTab: SidebarTab = .update
+    @Published var volumes: [SDVolumeInfo] = []
+    @Published var selectedVolumeID: String?
+    @Published var preserveItems: [PreserveItem] = []
+
+    @Published var sourceMode: UpdateSourceMode = .onlinePack {
+        didSet {
+            if sourceMode == .githubOfficial {
+                preserveHekateIPLConfig = true
+                preserveAtmosphereHosts = true
+            } else {
+                preserveHekateIPLConfig = false
+                preserveAtmosphereHosts = false
+            }
+        }
+    }
+
+    // Online pack source state
+    @Published var packSources: [PackSourceDefinition] = []
+    @Published var selectedPackSourceID: String?
+    @Published var selectedPackRelease: GitHubReleaseInfo?
+    @Published var matchedPackAssets: [GitHubAssetInfo] = []
+    @Published var selectedAssetID: Int?
+    @Published var isFetchingPackRelease = false
+    @Published var showAddSourceSheet = false
+    @Published var showSourceGuideSheet = false
+
+    // Local source state
+    @Published var localSourceURL: URL?
+    @Published var stagedLocalURL: URL?
+    @Published var stagedPreviewItems: [String] = []
+    @Published var isPreparingLocalPackage = false
+    @Published var isDropTargeted = false
+
+    // GitHub official source state
+    @Published var includePreReleases = true
+    @Published var atmosphereRelease: GitHubReleaseInfo?
+    @Published var hekateRelease: GitHubReleaseInfo?
+    @Published var copyHekateAsPayloadBin = true
+    @Published var githubMirrorPrefix = ""
+    @Published var isFetchingReleases = false
+
+    // Options
+    @Published var preserveHekateIPLConfig = false
+    @Published var preserveAtmosphereHosts = false
+    @Published var cleanJunkAfterDeploy = true
+    @Published var stripExtendedAttributes = true
+    @Published var autoEjectAfterDeploy = false
+
+    // Execution state
+    @Published var isBusy = false
+    @Published var progressValue: Double = 0
+    @Published var statusText = "就绪"
+    @Published var pendingPlan: UpdatePlan?
+    @Published var showPlanSheet = false
+    @Published var lastSuccessMessage: String?
+    @Published var errorMessage: String?
+    @Published var logs: [LogEntry] = []
+
+    // MTP / DBI state
+    @Published var usbConflicts: [USBConflictProcess] = []
+    @Published var mtpDevice: MtpDeviceSummary?
+    @Published var mtpStorages: [MtpStorageItem] = []
+    @Published var selectedMtpStorageID: UInt32?
+    @Published var mtpCurrentPath: String = "/"
+    @Published var mtpEntries: [MtpFileEntry] = []
+    @Published var selectedMtpEntryID: String?
+    @Published var mtpQueue: [MtpTransferTaskItem] = []
+    @Published var mtpActiveProgress: MtpTransferProgress?
+    @Published var isMtpConnecting = false
+    @Published var isMtpListing = false
+    @Published var isMtpTransferring = false
+    @Published var mtpDropTargeted = false
+    @Published var mtpStatusMessage = "请先在 Switch 上打开 DBI → Run MTP responder，并用数据线直连 Mac。"
+    @Published var showNewMtpFolderSheet = false
+    @Published var renameTargetEntry: MtpFileEntry?
+
+    private let sdService = SDCardService()
+    private let prepService = PackagePreparationService()
+    private let githubService = GitHubReleaseService()
+    private let deployService = DeploymentService()
+    private let sourceStore = PackSourceStore()
+    private let mtpService = MtpService()
+    private let stageCleanup = TempStageCleanup()
+    private var volumeWatcherTask: Task<Void, Never>?
+    private var mountObservers: [NSObjectProtocol] = []
+    private var lastObservedVolumeSignature: [String] = []
+    private var mtpQueueTask: Task<Void, Never>?
+
+    var selectedVolume: SDVolumeInfo? {
+        volumes.first(where: { $0.id == selectedVolumeID })
+    }
+
+    var selectedPackSource: PackSourceDefinition? {
+        packSources.first(where: { $0.id == selectedPackSourceID })
+    }
+
+    var selectedPackAsset: GitHubAssetInfo? {
+        matchedPackAssets.first(where: { $0.id == selectedAssetID }) ?? matchedPackAssets.first
+    }
+
+    var selectedMtpStorage: MtpStorageItem? {
+        mtpStorages.first(where: { $0.id == selectedMtpStorageID })
+    }
+
+    var selectedMtpEntry: MtpFileEntry? {
+        mtpEntries.first(where: { $0.id == selectedMtpEntryID })
+    }
+
+    var sourcesConfigPath: String {
+        sourceStore.configFileURL.path
+    }
+
+    var sourcesGuideText: String {
+        PackSourceStore.guideMarkdown(configPath: sourceStore.configFileURL.path)
+    }
+
+    var canPreparePlan: Bool {
+        guard selectedVolume != nil, !isBusy else { return false }
+        switch sourceMode {
+        case .onlinePack:
+            guard let source = selectedPackSource else { return false }
+            switch source.kind {
+            case .githubRelease:
+                return selectedPackAsset != nil && !isFetchingPackRelease
+            case .directArchiveURL:
+                guard let urlStr = source.directURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      URL(string: urlStr) != nil else { return false }
+                return true
+            }
+        case .localPackage:
+            return stagedLocalURL != nil && !isPreparingLocalPackage
+        case .githubOfficial:
+            return atmosphereRelease != nil && hekateRelease != nil && !isFetchingReleases
+        }
+    }
+
+    init() {
+        loadPackSources()
+        appendLog(.info, "应用已启动，正在持续监听 Switch SD 卡与 USB 状态。")
+        setupContinuousVolumeDetection()
+        Task {
+            await refreshVolumes(logIfEmpty: true)
+            await scanUSBConflicts()
+        }
+    }
+
+    deinit {
+        volumeWatcherTask?.cancel()
+        mtpQueueTask?.cancel()
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in mountObservers {
+            nc.removeObserver(obs)
+        }
+        let service = mtpService
+        Task.detached {
+            await service.shutdown()
+        }
+    }
+
+    private func setupContinuousVolumeDetection() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let mountObs = nc.addObserver(
+            forName: NSWorkspace.didMountNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refreshVolumes(onlyIfChanged: true)
+            }
+        }
+        let unmountObs = nc.addObserver(
+            forName: NSWorkspace.didUnmountNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refreshVolumes(onlyIfChanged: true)
+            }
+        }
+        mountObservers = [mountObs, unmountObs]
+
+        volumeWatcherTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled, let self else { break }
+                if !self.isBusy {
+                    await self.refreshVolumes(onlyIfChanged: true)
+                }
+            }
+        }
+    }
+
+    func loadPackSources() {
+        do {
+            let loaded = try sourceStore.loadSources()
+            let merged = try sourceStore.restoreBuiltInDefaults(mergingWith: loaded)
+            packSources = merged
+            if let current = selectedPackSourceID, merged.contains(where: { $0.id == current }) {
+                return
+            }
+            selectedPackSourceID = merged.first?.id
+        } catch {
+            packSources = PackSourceStore.builtInSources
+            selectedPackSourceID = packSources.first?.id
+            appendLog(.warning, "读取 sources.json 失败，已回退内置源：\(error.localizedDescription)")
+        }
+    }
+
+    func selectPackSource(id: String?) {
+        selectedPackSourceID = id
+        selectedPackRelease = nil
+        matchedPackAssets = []
+        selectedAssetID = nil
+        lastSuccessMessage = nil
+    }
+
+    func fetchSelectedPackRelease() async {
+        guard let source = selectedPackSource else { return }
+        guard source.kind == .githubRelease else { return }
+        guard let owner = source.owner, let repo = source.repo else {
+            presentError(SwitchUpdaterError.missingSource("该来源缺少 GitHub owner/repo 配置"))
+            return
+        }
+
+        isFetchingPackRelease = true
+        lastSuccessMessage = nil
+        appendLog(.info, "正在检查整合包更新：\(source.name)（\(owner)/\(repo)）...")
+
+        do {
+            let release = try await githubService.fetchLatestRelease(
+                owner: owner,
+                repo: repo,
+                includePreReleases: source.includePreReleases
+            )
+            let assets = githubService.matchingArchiveAssets(in: release, keyword: source.assetKeyword)
+            guard !assets.isEmpty else {
+                throw SwitchUpdaterError.assetNotFound("版本 \(release.tagName) 中未找到 .zip / .7z / .rar 附件")
+            }
+            selectedPackRelease = release
+            matchedPackAssets = assets
+            selectedAssetID = assets.first?.id
+            isFetchingPackRelease = false
+            appendLog(.success, "获取到 \(source.name) 最新版：\(release.tagName)（\(assets.count) 个压缩包可选）")
+        } catch {
+            isFetchingPackRelease = false
+            presentError(error)
+        }
+    }
+
+    func addCustomPackSource(_ newSource: PackSourceDefinition) {
+        var updated = packSources
+        if let idx = updated.firstIndex(where: { $0.id == newSource.id }) {
+            updated[idx] = newSource
+        } else {
+            updated.append(newSource)
+        }
+        do {
+            try sourceStore.saveSources(updated)
+            packSources = updated
+            selectPackSource(id: newSource.id)
+            appendLog(.success, "已保存自定义整合包来源：\(newSource.name)")
+        } catch {
+            presentError(error)
+        }
+    }
+
+    func deletePackSource(id: String) {
+        let updated = packSources.filter { $0.id != id }
+        do {
+            try sourceStore.saveSources(updated)
+            packSources = updated
+            if selectedPackSourceID == id {
+                selectPackSource(id: updated.first?.id)
+            }
+            appendLog(.info, "已移除来源：\(id)")
+        } catch {
+            presentError(error)
+        }
+    }
+
+    func restoreBuiltInSources() {
+        do {
+            let merged = try sourceStore.restoreBuiltInDefaults(mergingWith: packSources)
+            packSources = merged
+            if selectedPackSourceID == nil {
+                selectPackSource(id: merged.first?.id)
+            }
+            appendLog(.success, "已恢复并补充内置中文/热门整合包来源。")
+        } catch {
+            presentError(error)
+        }
+    }
+
+    func openSourcesConfigInFinder() {
+        do {
+            try sourceStore.ensureDirectoryAndGuideExist()
+            if !FileManager.default.fileExists(atPath: sourceStore.configFileURL.path) {
+                try sourceStore.saveSources(packSources)
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([sourceStore.configFileURL])
+        } catch {
+            presentError(error)
+        }
+    }
+
+    func reloadSourcesFromDisk() {
+        loadPackSources()
+        selectedPackRelease = nil
+        matchedPackAssets = []
+        selectedAssetID = nil
+        appendLog(.info, "已从 sources.json 重新加载 \(packSources.count) 个整合包来源。")
+    }
+
+    func refreshVolumes(onlyIfChanged: Bool = false, logIfEmpty: Bool = false) async {
+        let scanned = await sdService.scanMountedVolumes()
+        let signature = scanned.map { "\($0.id)|\($0.hasEmuMMC)|\($0.hasNintendo)|\($0.hasAtmosphere)" }
+        if onlyIfChanged && signature == lastObservedVolumeSignature {
+            return
+        }
+        lastObservedVolumeSignature = signature
+
+        let customVolumes = volumes.filter(\.isCustomFolder)
+        var merged = scanned
+        for custom in customVolumes where !merged.contains(where: { $0.id == custom.id }) {
+            merged.append(custom)
+        }
+        volumes = merged
+
+        if let current = selectedVolumeID, merged.contains(where: { $0.id == current }) {
+            await reloadPreserveItems()
+        } else if let firstSwitch = merged.first(where: \.isLikelySwitchSD) ?? merged.first {
+            selectedVolumeID = firstSwitch.id
+            await reloadPreserveItems()
+        } else {
+            selectedVolumeID = nil
+            preserveItems = []
+        }
+
+        if !scanned.isEmpty || logIfEmpty {
+            appendLog(.info, "自动检测磁盘：发现 \(scanned.count) 个外置/FAT卷。")
+        }
+    }
+
+    func selectVolume(id: String?) {
+        selectedVolumeID = id
+        lastSuccessMessage = nil
+        Task {
+            await reloadPreserveItems()
+        }
+    }
+
+    func reloadPreserveItems() async {
+        guard let volume = selectedVolume else {
+            preserveItems = []
+            return
+        }
+        do {
+            preserveItems = try sdService.scanPreserveItems(at: volume.url)
+        } catch {
+            preserveItems = []
+            appendLog(.warning, "读取 SD 卡目录失败：\(error.localizedDescription)")
+        }
+    }
+
+    func chooseCustomSDDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择 Switch SD 卡或目标文件夹"
+        panel.message = "请选择已挂载的 Switch TF 卡根目录"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
+            do {
+                try sdService.validateSafeTarget(url)
+                let info = await sdService.inspectCustomFolder(at: url)
+                if let idx = volumes.firstIndex(where: { $0.id == info.id }) {
+                    volumes[idx] = info
+                } else {
+                    volumes.append(info)
+                }
+                selectedVolumeID = info.id
+                await reloadPreserveItems()
+                appendLog(.info, "已选择目标目录：\(url.path)")
+            } catch {
+                presentError(error)
+            }
+        }
+    }
+
+    func chooseLocalPackage() {
+        let panel = NSOpenPanel()
+        panel.title = "选择大气层整合包（.zip / .7z / .rar 或已解压目录）"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        loadLocalPackage(from: url)
+    }
+
+    func loadLocalPackage(from url: URL) {
+        if let old = stagedLocalURL {
+            try? FileManager.default.removeItem(at: old)
+            stagedLocalURL = nil
+            stageCleanup.url = nil
+        }
+        localSourceURL = url
+        stagedPreviewItems = []
+        isPreparingLocalPackage = true
+        lastSuccessMessage = nil
+        appendLog(.info, "正在解析更新包：\(url.lastPathComponent)")
+
+        Task {
+            do {
+                let staged = try await prepService.prepareLocalPackage(from: url)
+                let items = try FileManager.default.contentsOfDirectory(atPath: staged.path)
+                    .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                stagedLocalURL = staged
+                stageCleanup.url = staged
+                stagedPreviewItems = items
+                isPreparingLocalPackage = false
+                appendLog(.success, "更新包校验通过，识别到 \(items.count) 个根目录项：\(items.joined(separator: ", "))")
+            } catch {
+                isPreparingLocalPackage = false
+                localSourceURL = nil
+                presentError(error)
+            }
+        }
+    }
+
+    func fetchOfficialReleases() async {
+        isFetchingReleases = true
+        lastSuccessMessage = nil
+        appendLog(.info, "正在从 GitHub 获取最新 Atmosphère 与 Hekate 版本...")
+        do {
+            async let atmoTask = githubService.fetchLatestAtmosphere(includePreReleases: includePreReleases)
+            async let hekateTask = githubService.fetchLatestHekate(includePreReleases: false)
+            let (atmo, hekate) = try await (atmoTask, hekateTask)
+            atmosphereRelease = atmo
+            hekateRelease = hekate
+            isFetchingReleases = false
+            appendLog(.success, "获取成功：Atmosphère \(atmo.tagName)，Hekate \(hekate.tagName)")
+        } catch {
+            isFetchingReleases = false
+            presentError(error)
+        }
+    }
+
+    func prepareAndShowUpdatePlan() {
+        guard let volume = selectedVolume else { return }
+        lastSuccessMessage = nil
+
+        Task {
+            isBusy = true
+            defer { isBusy = false }
+
+            do {
+                let stagedURL: URL
+                switch sourceMode {
+                case .onlinePack:
+                    guard let source = selectedPackSource else {
+                        throw SwitchUpdaterError.missingSource("请先选择一个整合包来源")
+                    }
+                    let downloadURL: URL
+                    let fileName: String
+                    switch source.kind {
+                    case .githubRelease:
+                        guard let asset = selectedPackAsset else {
+                            throw SwitchUpdaterError.missingSource("请先点击“检查最新版本”获取下载附件")
+                        }
+                        downloadURL = asset.downloadURL
+                        fileName = asset.name
+                    case .directArchiveURL:
+                        guard let raw = source.directURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              let url = URL(string: raw) else {
+                            throw SwitchUpdaterError.missingSource("直链地址无效")
+                        }
+                        downloadURL = url
+                        fileName = url.lastPathComponent.isEmpty ? "pack.zip" : url.lastPathComponent
+                    }
+                    progressValue = 0.08
+                    statusText = "正在下载并解析 \(source.name)..."
+                    stagedURL = try await githubService.prepareCustomPackArchive(
+                        from: downloadURL,
+                        fileName: fileName,
+                        mirrorPrefix: githubMirrorPrefix
+                    ) { msg in
+                        await MainActor.run {
+                            self.statusText = msg
+                            self.appendLog(.info, msg)
+                        }
+                    }
+
+                case .localPackage:
+                    guard let existing = stagedLocalURL else {
+                        throw SwitchUpdaterError.missingSource("请先选择本地整合包")
+                    }
+                    stagedURL = existing
+
+                case .githubOfficial:
+                    guard let atmo = atmosphereRelease, let hekate = hekateRelease else {
+                        throw SwitchUpdaterError.missingSource("请先拉取官方版本信息")
+                    }
+                    progressValue = 0.05
+                    statusText = "正在从 GitHub 下载并合并官方更新包..."
+                    let selection = OfficialBundleSelection(
+                        atmosphereRelease: atmo,
+                        hekateRelease: hekate,
+                        copyHekateAsPayloadBin: copyHekateAsPayloadBin,
+                        mirrorPrefix: githubMirrorPrefix
+                    )
+                    stagedURL = try await githubService.prepareOfficialBundle(selection: selection) { msg in
+                        await MainActor.run {
+                            self.statusText = msg
+                            self.appendLog(.info, msg)
+                        }
+                    }
+                }
+
+                let options = currentDeploymentOptions()
+                let plan = try deployService.buildUpdatePlan(
+                    targetVolume: volume,
+                    stagedRootURL: stagedURL,
+                    options: options
+                )
+                pendingPlan = plan
+                showPlanSheet = true
+                statusText = "等待确认更新计划"
+            } catch {
+                presentError(error)
+            }
+        }
+    }
+
+    func confirmAndExecutePlan() {
+        guard let plan = pendingPlan else { return }
+        showPlanSheet = false
+
+        Task {
+            isBusy = true
+            progressValue = 0.05
+            statusText = "准备开始更新..."
+            defer {
+                isBusy = false
+                if sourceMode != .localPackage {
+                    try? FileManager.default.removeItem(at: plan.stagedRootURL)
+                }
+                pendingPlan = nil
+            }
+
+            do {
+                let options = currentDeploymentOptions()
+                let cleanSummary = try await deployService.executeUpdate(
+                    plan: plan,
+                    options: options
+                ) { ratio, message in
+                    await MainActor.run {
+                        self.progressValue = ratio
+                        self.statusText = message
+                    }
+                }
+
+                var msg = "更新成功！已保留 \(plan.itemsToPreserve.joined(separator: "、"))，写入 \(plan.itemsToInstall.count) 个目录/文件。"
+                if let cleanSummary {
+                    msg += " 清理了 \(cleanSummary.totalRemoved) 个 Mac 隐藏文件。"
+                }
+                appendLog(.success, msg)
+
+                if autoEjectAfterDeploy && !plan.targetVolume.isCustomFolder {
+                    statusText = "正在安全推出 SD 卡..."
+                    try await sdService.ejectVolume(at: plan.targetVolume.url)
+                    msg += " SD 卡已安全推出，可以放心拔出。"
+                    appendLog(.success, "已安全推出 SD 卡：\(plan.targetVolume.name)")
+                    await refreshVolumes()
+                } else {
+                    await reloadPreserveItems()
+                }
+
+                lastSuccessMessage = msg
+                statusText = "更新完成"
+            } catch {
+                presentError(error)
+            }
+        }
+    }
+
+    func cancelPendingPlan() {
+        if let plan = pendingPlan, sourceMode != .localPackage {
+            try? FileManager.default.removeItem(at: plan.stagedRootURL)
+        }
+        pendingPlan = nil
+        showPlanSheet = false
+        statusText = "已取消更新"
+        appendLog(.info, "用户取消了本次更新。")
+    }
+
+    func runStandaloneCleanup() {
+        guard let volume = selectedVolume else { return }
+        lastSuccessMessage = nil
+        Task {
+            isBusy = true
+            statusText = "正在扫描并清理 macOS 隐藏文件..."
+            progressValue = 0.4
+            defer { isBusy = false }
+
+            do {
+                let summary = try await deployService.cleanMacJunk(
+                    at: volume.url,
+                    stripExtendedAttributes: stripExtendedAttributes
+                )
+                progressValue = 1.0
+                statusText = "清理完成"
+                let message = "清理完成：删除 ._* 文件 \(summary.removedDotUnderscoreCount) 个、.DS_Store \(summary.removedDSStoreCount) 个、系统垃圾 \(summary.removedSystemTrashCount) 项。"
+                lastSuccessMessage = message
+                appendLog(.success, message)
+            } catch {
+                presentError(error)
+            }
+        }
+    }
+
+    func ejectSelectedVolume() {
+        guard let volume = selectedVolume else { return }
+        Task {
+            isBusy = true
+            statusText = "正在安全推出 \(volume.name)..."
+            defer { isBusy = false }
+
+            do {
+                try await sdService.ejectVolume(at: volume.url)
+                appendLog(.success, "已安全推出 SD 卡：\(volume.name)")
+                lastSuccessMessage = "已安全推出 \(volume.name)，现在可以放心拔出读卡器。"
+                statusText = "已安全推出"
+                await refreshVolumes()
+            } catch {
+                presentError(error)
+            }
+        }
+    }
+
+    func togglePreserveItem(id: String, isSelected: Bool) {
+        guard let idx = preserveItems.firstIndex(where: { $0.id == id }) else { return }
+        if preserveItems[idx].isCoreProtected { return }
+        preserveItems[idx].isSelected = isSelected
+    }
+
+    // MARK: - MTP / Switch DBI Client
+
+    func scanUSBConflicts() async {
+        usbConflicts = await MtpService.scanConflictingUSBProcesses()
+    }
+
+    func releaseUSBConflicts() {
+        let current = usbConflicts
+        Task {
+            await MtpService.terminateConflictingProcesses(current)
+            await scanUSBConflicts()
+            appendLog(.info, "已尝试结束 \(current.count) 个可能占用 USB/MTP 的后台进程。")
+        }
+    }
+
+    func connectMtp() {
+        guard !isMtpConnecting else { return }
+        isMtpConnecting = true
+        mtpStatusMessage = "正在检测占用进程并连接 MTP 设备..."
+
+        Task {
+            await scanUSBConflicts()
+            do {
+                let (device, storages) = try await mtpService.connect()
+                mtpDevice = device
+                mtpStorages = storages
+                selectedMtpStorageID = storages.first?.id
+                mtpCurrentPath = "/"
+                selectedMtpEntryID = nil
+                isMtpConnecting = false
+                mtpStatusMessage = "已连接：\(device.displayTitle)"
+                appendLog(.success, "MTP 已连接：\(device.displayTitle)，识别到 \(storages.count) 个存储分区。")
+                await refreshMtpDirectory()
+            } catch {
+                isMtpConnecting = false
+                mtpDevice = nil
+                mtpStorages = []
+                mtpEntries = []
+                mtpStatusMessage = "连接失败：\(error.localizedDescription)"
+                presentError(error)
+            }
+        }
+    }
+
+    func disconnectMtp() {
+        Task {
+            await mtpService.disconnect()
+            mtpDevice = nil
+            mtpStorages = []
+            selectedMtpStorageID = nil
+            mtpEntries = []
+            mtpCurrentPath = "/"
+            selectedMtpEntryID = nil
+            mtpStatusMessage = "已断开 MTP 并释放 USB 句柄。"
+            appendLog(.info, "已断开 MTP 连接。")
+        }
+    }
+
+    func selectMtpStorage(id: UInt32) {
+        selectedMtpStorageID = id
+        mtpCurrentPath = "/"
+        selectedMtpEntryID = nil
+        Task {
+            await refreshMtpDirectory()
+        }
+    }
+
+    func refreshMtpDirectory() async {
+        guard let sid = selectedMtpStorageID, mtpDevice != nil else {
+            mtpEntries = []
+            return
+        }
+        isMtpListing = true
+        defer { isMtpListing = false }
+        do {
+            mtpEntries = try await mtpService.listDirectory(storageId: sid, path: mtpCurrentPath)
+        } catch {
+            mtpEntries = []
+            appendLog(.warning, "读取 MTP 目录 \(mtpCurrentPath) 失败：\(error.localizedDescription)")
+        }
+    }
+
+    func navigateMtp(to entry: MtpFileEntry) {
+        guard entry.isDir else { return }
+        mtpCurrentPath = entry.fullPath
+        selectedMtpEntryID = nil
+        Task {
+            await refreshMtpDirectory()
+        }
+    }
+
+    func navigateMtpUp() {
+        guard mtpCurrentPath != "/" else { return }
+        let trimmed = mtpCurrentPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        var parts = trimmed.split(separator: "/").map(String.init)
+        if !parts.isEmpty {
+            parts.removeLast()
+        }
+        mtpCurrentPath = parts.isEmpty ? "/" : "/" + parts.joined(separator: "/")
+        selectedMtpEntryID = nil
+        Task {
+            await refreshMtpDirectory()
+        }
+    }
+
+    func createMtpFolder(name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let sid = selectedMtpStorageID else { return }
+        let target = mtpCurrentPath == "/" ? "/\(trimmed)" : "\(mtpCurrentPath)/\(trimmed)"
+        Task {
+            do {
+                try await mtpService.makeDirectory(storageId: sid, path: target)
+                appendLog(.success, "已新建 MTP 目录：\(target)")
+                await refreshMtpDirectory()
+            } catch {
+                presentError(error)
+            }
+        }
+    }
+
+    func deleteMtpEntry(_ entry: MtpFileEntry) {
+        guard let sid = selectedMtpStorageID else { return }
+        Task {
+            do {
+                try await mtpService.deleteObject(storageId: sid, objectId: entry.objectId, path: entry.fullPath)
+                if selectedMtpEntryID == entry.id {
+                    selectedMtpEntryID = nil
+                }
+                appendLog(.info, "已删除 MTP 项目：\(entry.name)")
+                await refreshMtpDirectory()
+            } catch {
+                presentError(error)
+            }
+        }
+    }
+
+    func renameMtpEntry(_ entry: MtpFileEntry, newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != entry.name, let sid = selectedMtpStorageID else { return }
+        Task {
+            do {
+                try await mtpService.renameObject(
+                    storageId: sid,
+                    objectId: entry.objectId,
+                    path: entry.fullPath,
+                    newName: trimmed
+                )
+                appendLog(.success, "已重命名：\(entry.name) → \(trimmed)")
+                await refreshMtpDirectory()
+            } catch {
+                presentError(error)
+            }
+        }
+    }
+
+    func chooseLocalFilesForMtpUpload() {
+        let panel = NSOpenPanel()
+        panel.title = "选择要上传到 Switch / MTP 的文件或文件夹"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        enqueueMtpUploads(urls: panel.urls)
+    }
+
+    func enqueueMtpUploads(urls: [URL]) {
+        guard let sid = selectedMtpStorageID, mtpDevice != nil else {
+            presentError(SwitchUpdaterError.missingSource("请先连接 Switch MTP 并选择目标分区"))
+            return
+        }
+        let cleanURLs = urls.filter { !MtpService.isMacJunkPath($0) }
+        guard !cleanURLs.isEmpty else {
+            appendLog(.warning, "已过滤所有 macOS 隐藏垃圾文件（._* / .DS_Store），无有效文件上传。")
+            return
+        }
+
+        let dest = mtpCurrentPath
+        for url in cleanURLs {
+            let item = MtpTransferTaskItem(
+                kind: .upload,
+                title: url.lastPathComponent,
+                storageId: sid,
+                sources: [url.path],
+                destination: dest
+            )
+            mtpQueue.append(item)
+        }
+        appendLog(.info, "已加入上传队列 \(cleanURLs.count) 项，目标：\(selectedMtpStorage?.displayName ?? "")\(dest)")
+        processMtpQueueIfNeeded()
+    }
+
+    func downloadMtpEntry(_ entry: MtpFileEntry) {
+        guard let sid = selectedMtpStorageID, mtpDevice != nil else { return }
+        let panel = NSOpenPanel()
+        panel.title = "选择保存到 Mac 的目标文件夹"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+
+        guard panel.runModal() == .OK, let destURL = panel.url else { return }
+        let taskItem = MtpTransferTaskItem(
+            kind: .download,
+            title: entry.name,
+            storageId: sid,
+            sources: [entry.fullPath],
+            destination: destURL.path
+        )
+        mtpQueue.append(taskItem)
+        appendLog(.info, "已加入下载队列：\(entry.name) → \(destURL.path)")
+        processMtpQueueIfNeeded()
+    }
+
+    func cancelActiveMtpTransfer() {
+        mtpStatusMessage = "正在取消传输并安全重置 DBI 会话..."
+        Task {
+            await mtpService.cancelActiveTransfer()
+        }
+    }
+
+    func clearFinishedMtpTasks() {
+        mtpQueue.removeAll { $0.status != .pending && $0.status != .running }
+    }
+
+    private func processMtpQueueIfNeeded() {
+        guard mtpQueueTask == nil else { return }
+        mtpQueueTask = Task { [weak self] in
+            guard let self else { return }
+            self.isMtpTransferring = true
+            defer {
+                self.isMtpTransferring = false
+                self.mtpActiveProgress = nil
+                self.mtpQueueTask = nil
+            }
+
+            while let idx = self.mtpQueue.firstIndex(where: { $0.status == .pending }) {
+                var taskItem = self.mtpQueue[idx]
+                taskItem.status = .running
+                self.mtpQueue[idx] = taskItem
+                self.mtpStatusMessage = "正在\(taskItem.kind.rawValue)：\(taskItem.title)..."
+
+                do {
+                    switch taskItem.kind {
+                    case .upload:
+                        try await self.mtpService.upload(
+                            storageId: taskItem.storageId,
+                            sources: taskItem.sources,
+                            dest: taskItem.destination
+                        ) { prog in
+                            await MainActor.run {
+                                self.mtpActiveProgress = prog
+                            }
+                        }
+                    case .download:
+                        try await self.mtpService.download(
+                            storageId: taskItem.storageId,
+                            sources: taskItem.sources,
+                            destDir: taskItem.destination
+                        ) { prog in
+                            await MainActor.run {
+                                self.mtpActiveProgress = prog
+                            }
+                        }
+                    }
+
+                    if let latestIdx = self.mtpQueue.firstIndex(where: { $0.id == taskItem.id }) {
+                        self.mtpQueue[latestIdx].status = .completed
+                    }
+                    self.appendLog(.success, "\(taskItem.kind.rawValue)完成：\(taskItem.title)")
+                    await self.refreshMtpDirectory()
+                } catch is CancellationError {
+                    if let latestIdx = self.mtpQueue.firstIndex(where: { $0.id == taskItem.id }) {
+                        self.mtpQueue[latestIdx].status = .cancelled
+                        self.mtpQueue[latestIdx].errorMessage = "已取消并重置 USB 会话"
+                    }
+                    // Cancel remaining pending items so user can reconnect cleanly
+                    for pIdx in self.mtpQueue.indices where self.mtpQueue[pIdx].status == .pending {
+                        self.mtpQueue[pIdx].status = .cancelled
+                    }
+                    self.mtpDevice = nil
+                    self.mtpStorages = []
+                    self.mtpEntries = []
+                    self.mtpStatusMessage = "已取消传输并重置 DBI 会话，请重新点击「连接 MTP」。"
+                    self.appendLog(.warning, "已取消传输：\(taskItem.title)，USB 会话已安全重置。")
+                    break
+                } catch {
+                    if let latestIdx = self.mtpQueue.firstIndex(where: { $0.id == taskItem.id }) {
+                        self.mtpQueue[latestIdx].status = .failed
+                        self.mtpQueue[latestIdx].errorMessage = error.localizedDescription
+                    }
+                    self.mtpStatusMessage = "\(taskItem.kind.rawValue)失败：\(error.localizedDescription)"
+                    self.presentError(error)
+                }
+            }
+
+            if self.mtpDevice != nil && !self.mtpQueue.contains(where: { $0.status == .cancelled || $0.status == .failed }) {
+                self.mtpStatusMessage = "传输全部完成（已连接：\(self.mtpDevice?.displayTitle ?? "MTP")）"
+            }
+        }
+    }
+
+    func clearLogs() {
+        logs.removeAll()
+    }
+
+    func copyLogsToPasteboard() {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let text = logs.map { "[\(formatter.string(from: $0.timestamp))] [\($0.level.rawValue.uppercased())] \($0.message)" }
+            .joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private func currentDeploymentOptions() -> DeploymentOptions {
+        let selectedNames = Set(preserveItems.filter(\.isSelected).map(\.name))
+        return DeploymentOptions(
+            preserveTopLevelNames: selectedNames,
+            preserveHekateIPLConfig: preserveHekateIPLConfig,
+            preserveAtmosphereHosts: preserveAtmosphereHosts,
+            cleanJunkAfterDeploy: cleanJunkAfterDeploy,
+            stripExtendedAttributes: stripExtendedAttributes
+        )
+    }
+
+    private func presentError(_ error: Error) {
+        let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        errorMessage = message
+        statusText = "操作出错"
+        appendLog(.error, message)
+    }
+
+    private func appendLog(_ level: LogEntry.Level, _ message: String) {
+        logs.append(LogEntry(level: level, message: message))
+    }
+}

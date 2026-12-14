@@ -1,0 +1,7 @@
+.build/
+dist/
+.DS_Store
+._*
+*.xcuserdata
+*.xcuserstate
+MtpHelper/switch-mtp-helper
