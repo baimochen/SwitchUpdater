@@ -52,10 +52,11 @@
   * 浏览目录使用非递归单层请求，禁用预读探测；传输超时提升至 `60s`，支持 `>4GB` 大文件流式安装。
   * 支持队列管理、实时速率（`MB/s`）显示，以及**安全取消传输（即时中止并重置 USB/DBI 会话）**。
 
-### 3. Switch 主题中心（带缩略图与 NXThemesInstaller 一键部署）
-* **内置多主题库源**：接入 **Themezer 热门主题包**、**Themezer 最新发布**、**Themezer 单页主题库**（支持按主界面/锁屏/设置等页面过滤）以及 **CHROMA 极简主题系列（GitHub 精选 8 套）**，支持网格缩略图预览与分页搜索，也可通过 `theme_sources.json` 自定义添加主题源。
-* **无污染一键安装**：下载 `.zip` / `.nxtheme` 后自动清除 Mac 隐藏垃圾并写入 SD 卡 `/themes/` 或通过 MTP 传到 Switch。
-* **NXThemesInstaller 部署**：支持一键将官方最新版 `NXThemesInstaller.nro` 安装到 SD 卡 `/switch/` 目录。
+### 3. Switch 主题中心（带缩略图、本地导入与 SD / MTP 双通道一键部署）
+* **内置 5 大 Themezer 实时源**：接入 **Themezer 热门主题包**、**Themezer 近期流行趋势**、**Themezer 最新发布主题包**、**Themezer 最多收藏精选** 与 **Themezer 单页主题库**（支持按主界面/锁屏/系统设置等页面过滤），支持网格缩略图预览与分页搜索，也可通过 `theme_sources.json` 自定义添加 Themezer Hex ID 集合或直链主题源。
+* **本地主题导入**：支持从 Finder 选择或直接拖拽本地 `.nxtheme` 单页文件、`.zip` / `.7z` / `.rar` 主题压缩包或解压后的主题文件夹。
+* **SD 卡 / USB MTP 双通道一键安装**：下载或导入的主题自动清除 Mac 隐藏垃圾（`._*` / `.DS_Store`）后，既可一键写入 SD 卡 `/themes/`，也可直接通过 **USB DBI MTP** 部署到 Switch。
+* **NXThemesInstaller 部署**：支持一键获取官方最新版 `NXThemesInstaller.nro` 并直接安装到 SD 卡 `/switch/` 目录，或通过 **MTP** 一键部署到 Switch。
 
 ### 4. 诊断、备份与清理工具箱
 * **开机报错 Crash Report 智能诊断**：自动读取 `/atmosphere/crash_reports/` 与 `/atmosphere/fatal_reports/`，识别常见崩溃 `Program ID`（如旧主题 `0100000000001000`、旧版 `MissionControl`、`nx-ovlloader` 等）与 `toolbox.json` 插件名，支持一键禁用或移除冲突模块。
@@ -127,6 +128,31 @@
 ```
 保存后在 App 内点击 **「管理配置 → 重新从磁盘加载配置」** 即可生效。
 
+### 自定义主题源 (`theme_sources.json`)
+主题源配置文件位于 `~/Library/Application Support/SwitchUpdater/theme_sources.json`，支持以下 `kind`：
+* `themezerPopularPacks` / `themezerTrendingPacks` / `themezerLatestPacks` / `themezerMostSavedPacks` / `themezerSingleThemes`：Themezer GraphQL 实时源
+* `themezerHexList`：指定多个 Themezer 主题/包 Hex ID（`hexIds` 数组）组成合集
+* `directThemeArchive`：任意 `.zip` / `.7z` / `.rar` / `.nxtheme` 直链主题（配合 `directURL` 与可选 `thumbnailURL`）
+
+---
+
+## MCP Server 接入示例（AI 客户端）
+
+在 Claude Desktop、Cursor 或 Antigravity 的 MCP 配置中添加以下 stdio 服务条目（也可在 App 内「MCP 服务」页面一键复制并自检）：
+
+```json
+{
+  "mcpServers": {
+    "switch-helper": {
+      "command": "/Applications/Switch 助手.app/Contents/MacOS/switch-helper-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+提供 `scan_sd_cards`、`clean_sd_junk`、`diagnose_crash_reports`、`create_snapshot` / `restore_snapshot`、`search_switch_themes`、`install_switch_theme`、`install_nxthemes_installer`、`update_atmosphere_from_local`、`mtp_connect_and_list`、`mtp_upload_files` 等 16 个工具。
+
 ---
 
 ## 环境要求与从源码构建
@@ -159,7 +185,7 @@ ditto "dist/Switch 助手.app" "/Applications/Switch 助手.app"
 
 ```text
 SwitchUpdater/
-├── Package.swift                      # SwiftPM 配置（SwitchUpdaterCore / SwitchUpdaterApp / Tests）
+├── Package.swift                      # SwiftPM 配置（Core / App / SwitchHelperMCP / Tests）
 ├── Sources/
 │   ├── SwitchUpdaterCore/             # 核心业务逻辑与服务层
 │   │   ├── Models.swift               # 卷信息、更新计划、发布信息与错误模型
@@ -169,12 +195,17 @@ SwitchUpdater/
 │   │   ├── GitHubReleaseService.swift # GitHub Releases API、直链下载与镜像控制
 │   │   ├── PackSourceStore.swift      # 内置与自定义整合包源持久化管理
 │   │   ├── DeploymentService.swift    # 更新计划预览、子配置备份恢复与部署流水线
+│   │   ├── SnapshotService.swift      # 更新前自动系统快照备份与一键回滚
+│   │   ├── CrashReportService.swift   # 大气层崩溃日志解析与冲突模块诊断禁用
+│   │   ├── ThemeService.swift         # Themezer GraphQL 主题源、缩略图、本地导入与部署
 │   │   ├── MtpService.swift           # Go MTP 守护进程通信与 USB 冲突进程管理
 │   │   └── ProcessRunner.swift        # 异步子进程执行封装
-│   └── SwitchUpdaterApp/              # 原生 macOS SwiftUI 客户端
-│       ├── SwitchUpdaterApp.swift
-│       ├── AppViewModel.swift
-│       └── ContentView.swift
+│   ├── SwitchUpdaterApp/              # 原生 macOS SwiftUI 客户端
+│   │   ├── SwitchUpdaterApp.swift
+│   │   ├── AppViewModel.swift
+│   │   └── ContentView.swift
+│   └── SwitchHelperMCP/               # 标准 MCP JSON-RPC 2.0 stdio 服务端（16 个工具）
+│       └── main.swift
 ├── MtpHelper/                         # 基于 go-mtpx + libusb 的轻量 MTP 后台服务
 │   ├── go.mod
 │   └── main.go
