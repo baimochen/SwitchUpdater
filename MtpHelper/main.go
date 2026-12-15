@@ -17,15 +17,22 @@ import (
 	"github.com/ganeshrvel/go-mtpx"
 )
 
+type FilePropInput struct {
+	ObjectID uint32 `json:"objectId"`
+	FullPath string `json:"fullPath"`
+}
+
 type Request struct {
-	ID        string   `json:"id"`
-	Cmd       string   `json:"cmd"`
-	StorageID uint32   `json:"storageId,omitempty"`
-	Path      string   `json:"path,omitempty"`
-	ObjectID  uint32   `json:"objectId,omitempty"`
-	NewName   string   `json:"newName,omitempty"`
-	Sources   []string `json:"sources,omitempty"`
-	Dest      string   `json:"dest,omitempty"`
+	ID         string          `json:"id"`
+	Cmd        string          `json:"cmd"`
+	StorageID  uint32          `json:"storageId,omitempty"`
+	Path       string          `json:"path,omitempty"`
+	ObjectID   uint32          `json:"objectId,omitempty"`
+	NewName    string          `json:"newName,omitempty"`
+	Sources    []string        `json:"sources,omitempty"`
+	Dest       string          `json:"dest,omitempty"`
+	Props      []FilePropInput `json:"props,omitempty"`
+	VirtualMTP bool            `json:"virtualMtp,omitempty"`
 }
 
 type StorageItem struct {
@@ -76,10 +83,9 @@ var (
 
 	outMu sync.Mutex
 
-	devMu        sync.Mutex
-	activeDev    *mtp.Device
-	cancelFlag   atomic.Bool
-	transferBusy atomic.Bool
+	devMu      sync.Mutex
+	activeDev  *mtp.Device
+	cancelFlag atomic.Bool
 )
 
 func emit(resp Response) {
@@ -118,7 +124,6 @@ func openSession() (*DeviceSummary, []StorageItem, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	// Longer timeout for Switch DBI large file streaming & decompression pauses
 	dev.Timeout = 30000
 
 	info, err := mtpx.FetchDeviceInfo(dev)
@@ -191,13 +196,14 @@ func listDirectory(storageID uint32, dirPath string) ([]FileEntry, error) {
 	if dirPath == "" {
 		dirPath = "/"
 	}
+	dev.Timeout = 15000
 
 	entries := make([]FileEntry, 0)
 	_, _, _, err = mtpx.Walk(
 		dev,
 		storageID,
 		dirPath,
-		false, // non-recursive: never trigger deep pre-read probes on Switch DBI
+		false,
 		true,
 		false,
 		func(objectId uint32, fi *mtpx.FileInfo, walkErr error) error {
@@ -207,7 +213,6 @@ func listDirectory(storageID uint32, dirPath string) ([]FileEntry, error) {
 			if fi == nil || fi.Name == "" {
 				return nil
 			}
-			// Skip root marker entry itself if returned
 			if fi.FullPath == dirPath && fi.IsDir && dirPath == "/" {
 				return nil
 			}
@@ -233,6 +238,7 @@ type uploadUnit struct {
 	localPath string
 	destDir   string
 	size      int64
+	modTime   time.Time
 }
 
 func collectCleanUploadUnits(sources []string, destRoot string) ([]uploadUnit, int64, error) {
@@ -260,6 +266,7 @@ func collectCleanUploadUnits(sources []string, destRoot string) ([]uploadUnit, i
 				localPath: src,
 				destDir:   destRoot,
 				size:      info.Size(),
+				modTime:   info.ModTime(),
 			})
 			totalBytes += info.Size()
 			continue
@@ -307,6 +314,7 @@ func collectCleanUploadUnits(sources []string, destRoot string) ([]uploadUnit, i
 				localPath: p,
 				destDir:   targetDir,
 				size:      fi.Size(),
+				modTime:   fi.ModTime(),
 			})
 			totalBytes += fi.Size()
 			return nil
@@ -316,6 +324,127 @@ func collectCleanUploadUnits(sources []string, destRoot string) ([]uploadUnit, i
 		}
 	}
 	return units, totalBytes, nil
+}
+
+func resolveDestDirCached(
+	dev *mtp.Device,
+	storageID uint32,
+	destDir string,
+	dirCache map[string]uint32,
+) (uint32, error) {
+	cleanDir := strings.TrimRight(destDir, "/")
+	if cleanDir == "" {
+		cleanDir = "/"
+	}
+	if id, ok := dirCache[cleanDir]; ok {
+		return id, nil
+	}
+	if cleanDir == "/" {
+		dirCache["/"] = mtpx.ParentObjectId
+		return mtpx.ParentObjectId, nil
+	}
+	id, err := mtpx.MakeDirectory(dev, storageID, cleanDir)
+	if err != nil {
+		return 0, err
+	}
+	dirCache[cleanDir] = id
+	return id, nil
+}
+
+func fetchExistingFilesInDirCached(
+	dev *mtp.Device,
+	storageID uint32,
+	destDir string,
+	existingCache map[string]map[string]uint32,
+) map[string]uint32 {
+	cleanDir := strings.TrimRight(destDir, "/")
+	if cleanDir == "" {
+		cleanDir = "/"
+	}
+	if existing, ok := existingCache[cleanDir]; ok {
+		return existing
+	}
+
+	m := make(map[string]uint32)
+	_, _, _, err := mtpx.Walk(
+		dev,
+		storageID,
+		cleanDir,
+		false,
+		true,
+		false,
+		func(objectId uint32, fi *mtpx.FileInfo, walkErr error) error {
+			if walkErr != nil || fi == nil || fi.Name == "" || fi.IsDir {
+				return nil
+			}
+			m[fi.Name] = objectId
+			return nil
+		},
+	)
+	if err == nil {
+		existingCache[cleanDir] = m
+	}
+	return m
+}
+
+func sendSingleFileFast(
+	dev *mtp.Device,
+	storageID uint32,
+	parentID uint32,
+	unit uploadUnit,
+	existingFiles map[string]uint32,
+	skipOverwriteCheck bool,
+	onSent func(sent int64) error,
+) (uint32, error) {
+	fileName := filepath.Base(unit.localPath)
+
+	if !skipOverwriteCheck && existingFiles != nil {
+		if existingObjID, exists := existingFiles[fileName]; exists {
+			if err := mtpx.DeleteFile(dev, storageID, []mtpx.FileProp{{ObjectId: existingObjID}}); err != nil {
+				return 0, err
+			}
+			delete(existingFiles, fileName)
+		}
+	}
+
+	f, err := os.Open(unit.localPath)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	var compressedSize uint32
+	if unit.size > 0xFFFFFFFF {
+		compressedSize = 0xFFFFFFFF
+	} else {
+		compressedSize = uint32(unit.size)
+	}
+
+	objInfo := mtp.ObjectInfo{
+		StorageID:        storageID,
+		ObjectFormat:     mtp.OFC_Undefined,
+		ParentObject:     parentID,
+		Filename:         fileName,
+		CompressedSize:   compressedSize,
+		ModificationDate: unit.modTime,
+	}
+
+	_, _, objID, err := dev.SendObjectInfo(storageID, parentID, &objInfo)
+	if err != nil {
+		return objID, err
+	}
+
+	err = dev.SendObject(f, unit.size, func(sent int64) error {
+		return onSent(sent)
+	})
+	if err != nil {
+		return objID, err
+	}
+
+	if existingFiles != nil {
+		existingFiles[fileName] = objID
+	}
+	return objID, nil
 }
 
 func runUpload(req Request) {
@@ -331,19 +460,23 @@ func runUpload(req Request) {
 		return
 	}
 	if len(units) == 0 {
-		emit(Response{ID: req.ID, Type: "result", OK: false, Error: "没有可上传的有效文件（可能全为 Mac 隐藏垃圾文件）"})
+		emit(Response{ID: req.ID, Type: "result", OK: false, Error: "没有可上传的有效文件（已过滤 Mac 隐藏文件）"})
 		return
 	}
 
 	cancelFlag.Store(false)
-	transferBusy.Store(true)
-	defer transferBusy.Store(false)
-
 	dev.Timeout = 60000
+
+	dirCache := map[string]uint32{"/": mtpx.ParentObjectId}
+	existingCache := make(map[string]map[string]uint32)
+
 	var completedBytes int64
 	var filesSent int64
 	totalFiles := int64(len(units))
 	lastEmit := time.Time{}
+	lastSpeedSampleTime := time.Now()
+	var lastSpeedSampleBytes int64
+	var currentSpeedMBps float64
 
 	for _, unit := range units {
 		if cancelFlag.Load() {
@@ -352,39 +485,49 @@ func runUpload(req Request) {
 			return
 		}
 
-		fileName := filepath.Base(unit.localPath)
-		var currentFileSent int64
+		parentID, err := resolveDestDirCached(dev, req.StorageID, unit.destDir, dirCache)
+		if err != nil {
+			emit(Response{ID: req.ID, Type: "result", OK: false, Error: err.Error()})
+			return
+		}
 
-		_, _, _, upErr := mtpx.UploadFiles(
+		var existingFiles map[string]uint32
+		if !req.VirtualMTP {
+			existingFiles = fetchExistingFilesInDirCached(dev, req.StorageID, unit.destDir, existingCache)
+		}
+
+		fileName := filepath.Base(unit.localPath)
+		_, upErr := sendSingleFileFast(
 			dev,
 			req.StorageID,
-			[]string{unit.localPath},
-			unit.destDir,
-			false, // skip redundant local preprocess since we already computed clean sizes
-			nil,
-			func(pi *mtpx.ProgressInfo, cbErr error) error {
+			parentID,
+			unit,
+			existingFiles,
+			req.VirtualMTP,
+			func(sent int64) error {
 				if cancelFlag.Load() {
 					return errCancelled
 				}
-				if cbErr != nil {
-					return cbErr
-				}
-				if pi == nil {
-					return nil
-				}
-				if pi.ActiveFileSize != nil {
-					currentFileSent = pi.ActiveFileSize.Sent
-				}
-				overallSent := completedBytes + currentFileSent
-				pct := float64(0)
-				if totalBytes > 0 {
-					pct = (float64(overallSent) / float64(totalBytes)) * 100.0
-					if pct > 100.0 {
-						pct = 100.0
+				overallSent := completedBytes + sent
+				now := time.Now()
+				if dt := now.Sub(lastSpeedSampleTime).Seconds(); dt >= 0.4 {
+					delta := overallSent - lastSpeedSampleBytes
+					if delta >= 0 {
+						currentSpeedMBps = (float64(delta) / (1024.0 * 1024.0)) / dt
 					}
+					lastSpeedSampleTime = now
+					lastSpeedSampleBytes = overallSent
 				}
-				if time.Since(lastEmit) >= 120*time.Millisecond || pi.Status == mtpx.Completed {
-					lastEmit = time.Now()
+
+				if now.Sub(lastEmit) >= 120*time.Millisecond || sent == unit.size {
+					lastEmit = now
+					pct := 0.0
+					if totalBytes > 0 {
+						pct = (float64(overallSent) / float64(totalBytes)) * 100.0
+						if pct > 100.0 {
+							pct = 100.0
+						}
+					}
 					emit(Response{
 						ID:         req.ID,
 						Type:       "progress",
@@ -392,7 +535,7 @@ func runUpload(req Request) {
 						SentBytes:  overallSent,
 						TotalBytes: totalBytes,
 						Percent:    pct,
-						SpeedMBps:  pi.Speed,
+						SpeedMBps:  currentSpeedMBps,
 						FilesSent:  filesSent,
 						TotalFiles: totalFiles,
 					})
@@ -439,9 +582,6 @@ func runDownload(req Request) {
 	}
 
 	cancelFlag.Store(false)
-	transferBusy.Store(true)
-	defer transferBusy.Store(false)
-
 	dev.Timeout = 60000
 	lastEmit := time.Time{}
 
@@ -598,6 +738,42 @@ func handleCommand(req Request) {
 		}
 		emit(Response{ID: req.ID, Type: "result", OK: true})
 
+	case "rmBatch":
+		dev, err := getDevice()
+		if err != nil {
+			emit(Response{ID: req.ID, Type: "result", OK: false, Error: err.Error()})
+			return
+		}
+		dev.Timeout = 30000
+		cancelFlag.Store(false)
+		total := int64(len(req.Props))
+		props := make([]mtpx.FileProp, 0, len(req.Props))
+		for _, p := range req.Props {
+			props = append(props, mtpx.FileProp{ObjectId: p.ObjectID, FullPath: p.FullPath})
+		}
+		for idx, prop := range props {
+			if cancelFlag.Load() {
+				closeSession()
+				emit(Response{ID: req.ID, Type: "result", OK: false, Cancelled: true, Error: "已取消批量删除并重置 USB 会话"})
+				return
+			}
+			if err := mtpx.DeleteFile(dev, req.StorageID, []mtpx.FileProp{prop}); err != nil {
+				emit(Response{ID: req.ID, Type: "result", OK: false, Error: fmt.Sprintf("删除 %s 失败: %v", prop.FullPath, err)})
+				return
+			}
+			emit(Response{
+				ID:         req.ID,
+				Type:       "progress",
+				FileName:   filepath.Base(prop.FullPath),
+				SentBytes:  int64(idx + 1),
+				TotalBytes: total,
+				Percent:    (float64(idx+1) / float64(max(1, total))) * 100.0,
+				FilesSent:  int64(idx + 1),
+				TotalFiles: total,
+			})
+		}
+		emit(Response{ID: req.ID, Type: "result", OK: true, FilesSent: total, TotalFiles: total})
+
 	case "rename":
 		dev, err := getDevice()
 		if err != nil {
@@ -628,7 +804,7 @@ func main() {
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
-	workCh := make(chan Request, 16)
+	workCh := make(chan Request, 64)
 	go func() {
 		for req := range workCh {
 			handleCommand(req)

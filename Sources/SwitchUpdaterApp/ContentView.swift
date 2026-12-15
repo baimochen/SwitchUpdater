@@ -100,6 +100,18 @@ struct ContentView: View {
         } message: {
             Text(viewModel.errorMessage ?? "")
         }
+        .alert("确认删除 MTP 项目", isPresented: $viewModel.showDeleteMtpConfirmAlert) {
+            Button("取消", role: .cancel) {
+                viewModel.pendingDeleteEntries = []
+            }
+            Button("删除", role: .destructive) {
+                viewModel.confirmDeletePendingMtpEntries()
+            }
+        } message: {
+            let count = viewModel.pendingDeleteEntries.count
+            let preview = viewModel.pendingDeleteEntries.prefix(3).map(\.name).joined(separator: "、")
+            Text(count == 1 ? "确定要从 Switch 删除「\(preview)」吗？此操作不可撤销。" : "确定要从 Switch 批量删除 \(count) 个项目（\(preview)...）吗？此操作不可撤销。")
+        }
     }
 }
 
@@ -750,39 +762,57 @@ private struct MtpTransferDetailView: View {
     @ObservedObject var viewModel: AppViewModel
 
     var body: some View {
-        Form {
-            connectionSection
-            if viewModel.mtpDevice != nil {
-                storageAndPathSection
-                fileBrowserSection
+        VStack(spacing: 0) {
+            connectionAndStorageHeader
+            Divider()
+
+            if viewModel.mtpDevice == nil {
+                notConnectedPlaceholder
+            } else {
+                finderToolbarAndBreadcrumbs
+                Divider()
+                finderTableArea
+                Divider()
+                finderBottomStatusAndQueue
             }
-            transferQueueSection
         }
-        .formStyle(.grouped)
-        .navigationTitle("DBI / MTP 传输")
+        .navigationTitle("DBI / MTP 文件管理")
     }
 
     @ViewBuilder
-    private var connectionSection: some View {
-        Section("MTP 设备连接与 USB 冲突检测") {
+    private var connectionAndStorageHeader: some View {
+        VStack(spacing: 8) {
             HStack(spacing: 12) {
                 Image(systemName: viewModel.mtpDevice != nil ? "cable.connector.horizontal" : "cable.connector.slash")
                     .font(.title2)
                     .foregroundStyle(viewModel.mtpDevice != nil ? .green : .secondary)
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(viewModel.mtpDevice?.displayTitle ?? "未连接 MTP 设备")
                         .font(.headline)
                     Text(viewModel.mtpStatusMessage)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
                 Spacer()
 
+                if viewModel.mtpDevice != nil {
+                    Picker("存储分区", selection: Binding(
+                        get: { viewModel.selectedMtpStorageID ?? viewModel.mtpStorages.first?.id ?? 0 },
+                        set: { viewModel.selectMtpStorage(id: $0) }
+                    )) {
+                        ForEach(viewModel.mtpStorages) { storage in
+                            Text(storageLabel(storage)).tag(storage.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 260)
+                }
+
                 if viewModel.isMtpConnecting {
-                    ProgressView()
-                        .controlSize(.small)
+                    ProgressView().controlSize(.small)
                 } else if viewModel.mtpDevice != nil {
                     Button("断开并释放 USB") {
                         viewModel.disconnectMtp()
@@ -796,14 +826,14 @@ private struct MtpTransferDetailView: View {
                 }
             }
 
-            HStack {
+            HStack(spacing: 8) {
                 if viewModel.usbConflicts.isEmpty {
-                    Label("未发现抢占 USB 接口的常见后台进程（PTPCamera / 网盘等）", systemImage: "checkmark.shield.fill")
+                    Label("USB 接口空闲（未发现 PTPCamera / 网盘占用）", systemImage: "checkmark.shield.fill")
                         .font(.caption)
                         .foregroundStyle(.green)
                 } else {
                     Label(
-                        "检测到可能抢占 USB 的进程：\(viewModel.usbConflicts.map(\.displayName).joined(separator: "、"))",
+                        "占用 USB 进程：\(viewModel.usbConflicts.map(\.displayName).joined(separator: "、"))",
                         systemImage: "exclamationmark.triangle.fill"
                     )
                     .font(.caption)
@@ -812,7 +842,13 @@ private struct MtpTransferDetailView: View {
 
                 Spacer()
 
-                Button("重新检测") {
+                if let activeStorage = viewModel.selectedMtpStorage, activeStorage.isDBIVirtualInstallStorage {
+                    Label("DBI 虚拟安装区（支持 >4GB 流式安装，已屏蔽隐藏文件）", systemImage: "bolt.shield.fill")
+                        .font(.caption)
+                        .foregroundStyle(.blue)
+                }
+
+                Button("检测占用") {
                     Task { await viewModel.scanUSBConflicts() }
                 }
                 .font(.caption)
@@ -825,43 +861,76 @@ private struct MtpTransferDetailView: View {
                 }
             }
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.bar)
     }
 
     @ViewBuilder
-    private var storageAndPathSection: some View {
-        Section("存储分区与 DBI 虚拟目录") {
-            Picker("目标存储", selection: Binding(
-                get: { viewModel.selectedMtpStorageID ?? viewModel.mtpStorages.first?.id ?? 0 },
-                set: { viewModel.selectMtpStorage(id: $0) }
-            )) {
-                ForEach(viewModel.mtpStorages) { storage in
-                    Text(storageLabel(storage)).tag(storage.id)
+    private var notConnectedPlaceholder: some View {
+        VStack(spacing: 14) {
+            ContentUnavailableView {
+                Label("尚未连接 Switch DBI / MTP", systemImage: "cable.connector")
+            } description: {
+                Text("1. 在 Switch 上打开 DBI → Run MTP responder\n2. 使用数据线直连 Mac\n3. 点击右上角「连接 Switch / MTP」，即可像访达一样全选、拖拽上传或批量删除")
+            } actions: {
+                Button("连接 Switch / MTP") {
+                    viewModel.connectMtp()
                 }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
             }
 
-            if let activeStorage = viewModel.selectedMtpStorage, activeStorage.isDBIVirtualInstallStorage {
-                Label(
-                    "已识别为 Switch DBI 虚拟安装目录：可直接拖入 .nsp / .nsz / .xci / .xcz（支持 >4GB 大文件流式发送），已自动过滤 .DS_Store 与 ._* 隐藏文件，并禁用预读探测。",
-                    systemImage: "bolt.shield.fill"
-                )
-                .font(.caption)
-                .foregroundStyle(.blue)
+            if !viewModel.mtpQueue.isEmpty {
+                Divider()
+                transferQueueList
+                    .frame(height: 160)
             }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 
+    @ViewBuilder
+    private var finderToolbarAndBreadcrumbs: some View {
+        VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Button {
                     viewModel.navigateMtpUp()
                 } label: {
-                    Label("上级", systemImage: "chevron.left")
+                    Image(systemName: "chevron.left")
                 }
                 .disabled(viewModel.mtpCurrentPath == "/" || viewModel.isMtpListing)
+                .help("返回上一级目录")
 
-                Text(viewModel.mtpCurrentPath)
-                    .font(.callout.monospaced())
-                    .lineLimit(1)
-                    .truncationMode(.head)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(Array(viewModel.mtpBreadcrumbs.enumerated()), id: \.offset) { idx, crumb in
+                            if idx > 0 {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button(crumb.title) {
+                                viewModel.navigateMtpToPath(crumb.path)
+                            }
+                            .buttonStyle(.plain)
+                            .font(idx == viewModel.mtpBreadcrumbs.count - 1 ? .callout.weight(.semibold) : .callout)
+                            .foregroundStyle(idx == viewModel.mtpBreadcrumbs.count - 1 ? Color.primary : Color.secondary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(Color.secondary.opacity(0.08))
+                            )
+                        }
+                    }
+                }
 
                 Spacer()
+
+                TextField("筛选当前目录...", text: $viewModel.mtpSearchQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 170)
 
                 if viewModel.isMtpListing {
                     ProgressView().controlSize(.small)
@@ -872,7 +941,23 @@ private struct MtpTransferDetailView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .help("刷新当前目录")
+                .help("刷新目录 (⌘R)")
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    viewModel.selectAllMtpEntries()
+                } label: {
+                    Label("全选", systemImage: "checkmark.circle")
+                }
+                .disabled(viewModel.filteredSortedMtpEntries.isEmpty)
+                .help("全选当前目录文件 (⌘A)")
+
+                if !viewModel.selectedMtpEntryIDs.isEmpty {
+                    Button("取消选择") {
+                        viewModel.deselectAllMtpEntries()
+                    }
+                }
 
                 Button {
                     viewModel.showNewMtpFolderSheet = true
@@ -880,203 +965,269 @@ private struct MtpTransferDetailView: View {
                     Label("新建文件夹", systemImage: "folder.badge.plus")
                 }
                 .disabled(viewModel.isMtpTransferring || (viewModel.selectedMtpStorage?.isDBIVirtualInstallStorage ?? false))
+                .help("新建文件夹 (⇧⌘N)")
+
+                Spacer()
 
                 Button {
                     viewModel.chooseLocalFilesForMtpUpload()
                 } label: {
-                    Label("上传文件...", systemImage: "arrow.up.doc")
+                    Label("导入 / 上传...", systemImage: "arrow.up.doc")
                 }
                 .buttonStyle(.borderedProminent)
+
+                Button {
+                    viewModel.downloadSelectedMtpEntries()
+                } label: {
+                    Label("下载选中", systemImage: "arrow.down.doc")
+                }
+                .disabled(viewModel.selectedMtpEntryIDs.isEmpty)
+
+                Button(role: .destructive) {
+                    viewModel.requestDeleteSelectedMtpEntries()
+                } label: {
+                    Label("删除选中", systemImage: "trash")
+                }
+                .disabled(viewModel.selectedMtpEntryIDs.isEmpty || viewModel.isMtpTransferring)
             }
+            .controlSize(.small)
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
     }
 
     @ViewBuilder
-    private var fileBrowserSection: some View {
-        Section("文件列表与拖拽上传区（基于 go-mtpx + libusb）") {
-            VStack(spacing: 10) {
-                HStack(spacing: 10) {
-                    Image(systemName: "arrow.up.to.line.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(viewModel.mtpDropTargeted ? Color.accentColor : Color.secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("拖拽本地文件或文件夹到此处即可加入传输队列")
-                            .font(.callout.weight(.medium))
-                        Text("支持大文件（>4GB）流式传输，自动屏蔽 Mac 隐藏文件（.DS_Store / ._*）")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+    private var finderTableArea: some View {
+        ZStack {
+            Table(
+                viewModel.filteredSortedMtpEntries,
+                selection: $viewModel.selectedMtpEntryIDs,
+                sortOrder: $viewModel.mtpSortOrder
+            ) {
+                TableColumn("名称", value: \.name) { entry in
+                    HStack(spacing: 8) {
+                        Image(systemName: entry.isDir ? "folder.fill" : "doc.fill")
+                            .foregroundStyle(entry.isDir ? Color.accentColor : Color.secondary)
+                            .frame(width: 16)
+                        Text(entry.name)
+                            .lineLimit(1)
                     }
-                    Spacer()
                 }
-                .padding(10)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(
-                            viewModel.mtpDropTargeted ? Color.accentColor : Color.secondary.opacity(0.3),
-                            style: StrokeStyle(lineWidth: 1.5, dash: [5])
-                        )
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(viewModel.mtpDropTargeted ? Color.accentColor.opacity(0.08) : Color.clear)
-                        )
-                )
-                .onDrop(of: [.fileURL], isTargeted: $viewModel.mtpDropTargeted) { providers in
-                    var collected: [URL] = []
-                    let group = DispatchGroup()
-                    for provider in providers {
-                        group.enter()
-                        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                            defer { group.leave() }
-                            if let data = item as? Data,
-                               let url = URL(dataRepresentation: data, relativeTo: nil) {
-                                collected.append(url)
-                            }
-                        }
-                    }
-                    group.notify(queue: .main) {
-                        if !collected.isEmpty {
-                            viewModel.enqueueMtpUploads(urls: collected)
-                        }
-                    }
-                    return true
-                }
+                .width(min: 220, ideal: 340)
 
-                if viewModel.mtpEntries.isEmpty {
-                    Text(viewModel.isMtpListing ? "正在读取目录..." : "当前目录为空（或这是等待拖入安装包安装的 DBI 虚拟目录）")
+                TableColumn("大小", value: \.size) { entry in
+                    Text(entry.isDir ? "--" : formatBytes(entry.size))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                .width(min: 80, ideal: 110)
+
+                TableColumn("类型", value: \.fileExtension) { entry in
+                    Text(entry.fileExtension.isEmpty ? "文件" : entry.fileExtension)
+                        .foregroundStyle(.secondary)
+                }
+                .width(min: 70, ideal: 90)
+
+                TableColumn("修改日期", value: \.modTime) { entry in
+                    Text(formatMtpDate(entry.modTime))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                .width(min: 130, ideal: 160)
+            }
+            .contextMenu(forSelectionType: MtpFileEntry.ID.self) { selectedIDs in
+                let targets = viewModel.mtpEntries.filter { selectedIDs.contains($0.id) }
+                if targets.count == 1, let single = targets.first, single.isDir {
+                    Button("打开文件夹") {
+                        viewModel.navigateMtp(to: single)
+                    }
+                    Divider()
+                }
+                if !targets.isEmpty {
+                    Button("下载到 Mac（\(targets.count) 项）") {
+                        viewModel.downloadMtpEntries(targets)
+                    }
+                    if targets.count == 1, let single = targets.first {
+                        Button("重命名...") {
+                            viewModel.renameTargetEntry = single
+                        }
+                    }
+                    Divider()
+                    Button("删除选中（\(targets.count) 项）", role: .destructive) {
+                        viewModel.requestDeleteMtpEntries(targets)
+                    }
+                } else {
+                    Button("全选 (⌘A)") {
+                        viewModel.selectAllMtpEntries()
+                    }
+                    Button("新建文件夹") {
+                        viewModel.showNewMtpFolderSheet = true
+                    }
+                    .disabled(viewModel.selectedMtpStorage?.isDBIVirtualInstallStorage ?? false)
+                    Button("导入 / 上传文件到这里...") {
+                        viewModel.chooseLocalFilesForMtpUpload()
+                    }
+                    Button("刷新目录") {
+                        Task { await viewModel.refreshMtpDirectory() }
+                    }
+                }
+            } primaryAction: { selectedIDs in
+                if selectedIDs.count == 1,
+                   let id = selectedIDs.first,
+                   let entry = viewModel.mtpEntries.first(where: { $0.id == id }) {
+                    if entry.isDir {
+                        viewModel.navigateMtp(to: entry)
+                    } else {
+                        viewModel.downloadMtpEntries([entry])
+                    }
+                }
+            }
+
+            if viewModel.filteredSortedMtpEntries.isEmpty && !viewModel.isMtpListing {
+                VStack(spacing: 8) {
+                    Image(systemName: "arrow.up.to.line.circle")
+                        .font(.system(size: 34))
+                        .foregroundStyle(.secondary)
+                    Text(viewModel.mtpSearchQuery.isEmpty ? "目录为空，可直接拖拽多个文件或文件夹到此处上传" : "没有匹配「\(viewModel.mtpSearchQuery)」的项目")
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                        .padding(.vertical, 12)
-                } else {
-                    ForEach(viewModel.mtpEntries) { entry in
-                        HStack(spacing: 10) {
-                            Image(systemName: entry.isDir ? "folder.fill" : "doc.fill")
-                                .foregroundStyle(entry.isDir ? Color.accentColor : Color.secondary)
-                                .frame(width: 18)
+                }
+                .allowsHitTesting(false)
+            }
 
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(entry.name)
-                                    .fontWeight(entry.isDir ? .medium : .regular)
-                                if !entry.isDir {
-                                    Text(formatBytes(entry.size))
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-
-                            Spacer()
-
-                            if entry.isDir {
-                                Button("打开") {
-                                    viewModel.navigateMtp(to: entry)
-                                }
-                                .buttonStyle(.link)
-                            }
-
-                            Button {
-                                viewModel.downloadMtpEntry(entry)
-                            } label: {
-                                Image(systemName: "arrow.down.circle")
-                            }
-                            .buttonStyle(.plain)
-                            .help("下载到 Mac")
-
-                            Button {
-                                viewModel.renameTargetEntry = entry
-                            } label: {
-                                Image(systemName: "pencil")
-                            }
-                            .buttonStyle(.plain)
-                            .help("重命名")
-
-                            Button(role: .destructive) {
-                                viewModel.deleteMtpEntry(entry)
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(.red)
-                            .help("删除")
-                        }
-                        .padding(.vertical, 3)
-                        .contentShape(Rectangle())
-                        .onTapGesture(count: 2) {
-                            if entry.isDir {
-                                viewModel.navigateMtp(to: entry)
-                            }
-                        }
+            if viewModel.mtpDropTargeted {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, dash: [6]))
+                    .background(Color.accentColor.opacity(0.08))
+                    .padding(6)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $viewModel.mtpDropTargeted) { providers in
+            var collected: [URL] = []
+            let group = DispatchGroup()
+            for provider in providers {
+                group.enter()
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    defer { group.leave() }
+                    if let data = item as? Data,
+                       let url = URL(dataRepresentation: data, relativeTo: nil) {
+                        collected.append(url)
                     }
                 }
             }
+            group.notify(queue: .main) {
+                if !collected.isEmpty {
+                    viewModel.enqueueMtpUploads(urls: collected)
+                }
+            }
+            return true
         }
     }
 
     @ViewBuilder
-    private var transferQueueSection: some View {
-        Section("传输队列与实时进度") {
+    private var finderBottomStatusAndQueue: some View {
+        VStack(spacing: 0) {
             if let prog = viewModel.mtpActiveProgress {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text(prog.fileName.isEmpty ? "正在传输..." : prog.fileName)
-                            .font(.callout.weight(.medium))
+                        Text(prog.fileName.isEmpty ? "正在执行..." : prog.fileName)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
                         Spacer()
-                        Text(String(format: "%.1f%% · %.1f MB/s", prog.percent, prog.speedMBps))
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
+                        if prog.speedMBps > 0 {
+                            Text(String(format: "%.1f%% · %.1f MB/s", prog.percent, prog.speedMBps))
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(String(format: "%.1f%%", prog.percent))
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     ProgressView(value: min(100, max(0, prog.percent)), total: 100)
                     HStack {
-                        Text("已传 \(formatBytes(prog.sentBytes)) / 共 \(formatBytes(prog.totalBytes))")
+                        Text("进度 \(prog.filesSent)/\(max(prog.filesSent, prog.totalFiles)) · \(formatBytes(prog.sentBytes)) / \(formatBytes(prog.totalBytes))")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("取消传输（重置 DBI 状态）", role: .destructive) {
+                        Button("取消任务（安全重置 DBI）", role: .destructive) {
                             viewModel.cancelActiveMtpTransfer()
                         }
                         .font(.caption)
                     }
                 }
-                .padding(.vertical, 4)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                Divider()
             }
 
-            if viewModel.mtpQueue.isEmpty {
-                Text("暂无传输任务")
-                    .font(.callout)
+            HStack {
+                Text("共 \(viewModel.filteredSortedMtpEntries.count) 项")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
-            } else {
-                HStack {
-                    Text("队列共 \(viewModel.mtpQueue.count) 项")
+                if !viewModel.selectedMtpEntryIDs.isEmpty {
+                    Text("· 已选 \(viewModel.selectedMtpEntryIDs.count) 项（文件共 \(formatBytes(viewModel.selectedMtpTotalBytes))）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("清除已结束记录") {
-                        viewModel.clearFinishedMtpTasks()
-                    }
-                    .font(.caption)
-                    .disabled(viewModel.isMtpTransferring)
                 }
+                Spacer()
+                Text("支持 ⌘A 全选 · Shift 连选 · ⌘ 多选 · 双击进入/下载 · 直接拖拽批量上传")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(.bar)
 
-                ForEach(viewModel.mtpQueue) { item in
-                    HStack(spacing: 8) {
-                        BadgePill(
-                            text: item.kind.rawValue,
-                            color: item.kind == .upload ? .blue : .purple
-                        )
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(item.title)
-                                .font(.callout)
-                            if let err = item.errorMessage {
-                                Text(err)
-                                    .font(.caption2)
-                                    .foregroundStyle(.red)
-                            }
-                        }
-                        Spacer()
-                        Text(item.status.rawValue)
-                            .font(.caption)
-                            .foregroundStyle(statusColor(for: item.status))
+            if !viewModel.mtpQueue.isEmpty {
+                Divider()
+                transferQueueList
+                    .frame(height: 110)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var transferQueueList: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("批量任务队列（\(viewModel.mtpQueue.count)）")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("清除已结束") {
+                    viewModel.clearFinishedMtpTasks()
+                }
+                .font(.caption)
+                .buttonStyle(.link)
+                .disabled(viewModel.isMtpTransferring)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 4)
+
+            List(viewModel.mtpQueue) { item in
+                HStack(spacing: 8) {
+                    BadgePill(
+                        text: item.kind.rawValue,
+                        color: badgeColor(for: item.kind)
+                    )
+                    Text(item.title)
+                        .font(.caption)
+                        .lineLimit(1)
+                    if let err = item.errorMessage {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                            .lineLimit(1)
                     }
+                    Spacer()
+                    Text(item.status.rawValue)
+                        .font(.caption2)
+                        .foregroundStyle(statusColor(for: item.status))
                 }
             }
+            .listStyle(.plain)
         }
     }
 
@@ -1087,6 +1238,14 @@ private struct MtpTransferDetailView: View {
         return storage.displayName
     }
 
+    private func badgeColor(for kind: MtpTransferKind) -> Color {
+        switch kind {
+        case .upload: return .blue
+        case .download: return .purple
+        case .delete: return .red
+        }
+    }
+
     private func statusColor(for status: MtpTransferTaskItem.Status) -> Color {
         switch status {
         case .pending: return .secondary
@@ -1095,6 +1254,17 @@ private struct MtpTransferDetailView: View {
         case .cancelled: return .orange
         case .failed: return .red
         }
+    }
+
+    private func formatMtpDate(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "--" }
+        let iso = ISO8601DateFormatter()
+        if let date = iso.date(from: raw) {
+            let fmt = DateFormatter()
+            fmt.dateFormat = "yyyy-MM-dd HH:mm"
+            return fmt.string(from: date)
+        }
+        return raw
     }
 }
 

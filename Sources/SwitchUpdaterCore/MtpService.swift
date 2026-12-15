@@ -59,6 +59,10 @@ public struct MtpFileEntry: Codable, Identifiable, Hashable, Sendable {
     public let modTime: String
 
     public var id: String { "\(objectId)-\(fullPath)" }
+
+    public var fileExtension: String {
+        isDir ? "文件夹" : (name as NSString).pathExtension.uppercased()
+    }
 }
 
 public struct MtpTransferProgress: Sendable {
@@ -74,12 +78,13 @@ public struct MtpTransferProgress: Sendable {
 public enum MtpTransferKind: String, Sendable {
     case upload = "上传"
     case download = "下载"
+    case delete = "删除"
 }
 
 public struct MtpTransferTaskItem: Identifiable, Hashable, Sendable {
     public enum Status: String, Sendable {
         case pending = "排队中"
-        case running = "传输中"
+        case running = "执行中"
         case completed = "已完成"
         case cancelled = "已取消"
         case failed = "失败"
@@ -91,6 +96,8 @@ public struct MtpTransferTaskItem: Identifiable, Hashable, Sendable {
     public let storageId: UInt32
     public let sources: [String]
     public let destination: String
+    public let deleteEntries: [MtpFileEntry]
+    public let isVirtualInstallStorage: Bool
     public var status: Status
     public var errorMessage: String?
 
@@ -99,8 +106,10 @@ public struct MtpTransferTaskItem: Identifiable, Hashable, Sendable {
         kind: MtpTransferKind,
         title: String,
         storageId: UInt32,
-        sources: [String],
-        destination: String,
+        sources: [String] = [],
+        destination: String = "",
+        deleteEntries: [MtpFileEntry] = [],
+        isVirtualInstallStorage: Bool = false,
         status: Status = .pending,
         errorMessage: String? = nil
     ) {
@@ -110,12 +119,19 @@ public struct MtpTransferTaskItem: Identifiable, Hashable, Sendable {
         self.storageId = storageId
         self.sources = sources
         self.destination = destination
+        self.deleteEntries = deleteEntries
+        self.isVirtualInstallStorage = isVirtualInstallStorage
         self.status = status
         self.errorMessage = errorMessage
     }
 }
 
 public actor MtpService {
+    private struct FilePropWire: Encodable {
+        let objectId: UInt32
+        let fullPath: String
+    }
+
     private struct WireRequest: Encodable {
         let id: String
         let cmd: String
@@ -125,6 +141,8 @@ public actor MtpService {
         let newName: String?
         let sources: [String]?
         let dest: String?
+        let props: [FilePropWire]?
+        let virtualMtp: Bool?
     }
 
     private struct WireResponse: Decodable {
@@ -147,9 +165,11 @@ public actor MtpService {
 
     private var process: Process?
     private var stdinHandle: FileHandle?
-    private var pendingContinuation: CheckedContinuation<WireResponse, Error>?
+    private var readerTask: Task<Void, Never>?
+    private var pendingContinuations: [String: CheckedContinuation<WireResponse, Error>] = [:]
+    private var isRequestInFlight = false
+    private var requestWaiters: [CheckedContinuation<Void, Never>] = []
     private var activeProgressHandler: (@Sendable (MtpTransferProgress) async -> Void)?
-    private var readBuffer = Data()
 
     public init() {}
 
@@ -161,9 +181,12 @@ public actor MtpService {
                 return bundled
             }
         }
-        let installed = URL(fileURLWithPath: "/Applications/大气层更新助手.app/Contents/MacOS/switch-mtp-helper")
-        if fm.isExecutableFile(atPath: installed.path) {
-            return installed
+        let candidates = [
+            "/Applications/Switch 助手.app/Contents/MacOS/switch-mtp-helper",
+            "/Applications/大气层更新助手.app/Contents/MacOS/switch-mtp-helper"
+        ]
+        for path in candidates where fm.isExecutableFile(atPath: path) {
+            return URL(fileURLWithPath: path)
         }
         return nil
     }
@@ -225,7 +248,7 @@ public actor MtpService {
 
     public func connect() async throws -> (MtpDeviceSummary, [MtpStorageItem]) {
         try ensureHelperRunning()
-        let resp = try await sendRequest(WireRequest(
+        let resp = try await sendSerializedRequest(WireRequest(
             id: UUID().uuidString,
             cmd: "connect",
             storageId: nil,
@@ -233,7 +256,9 @@ public actor MtpService {
             objectId: nil,
             newName: nil,
             sources: nil,
-            dest: nil
+            dest: nil,
+            props: nil,
+            virtualMtp: nil
         ))
         guard resp.ok == true, let device = resp.device else {
             throw SwitchUpdaterError.ioError(resp.error ?? "未检测到 Switch / MTP 设备，请确认已开启 DBI MTP responder。")
@@ -246,7 +271,7 @@ public actor MtpService {
             cleanupProcess()
             return
         }
-        _ = try? await sendRequest(WireRequest(
+        _ = try? await sendSerializedRequest(WireRequest(
             id: UUID().uuidString,
             cmd: "disconnect",
             storageId: nil,
@@ -254,13 +279,15 @@ public actor MtpService {
             objectId: nil,
             newName: nil,
             sources: nil,
-            dest: nil
+            dest: nil,
+            props: nil,
+            virtualMtp: nil
         ))
     }
 
     public func listDirectory(storageId: UInt32, path: String) async throws -> [MtpFileEntry] {
         try ensureHelperRunning()
-        let resp = try await sendRequest(WireRequest(
+        let resp = try await sendSerializedRequest(WireRequest(
             id: UUID().uuidString,
             cmd: "ls",
             storageId: storageId,
@@ -268,22 +295,19 @@ public actor MtpService {
             objectId: nil,
             newName: nil,
             sources: nil,
-            dest: nil
+            dest: nil,
+            props: nil,
+            virtualMtp: nil
         ))
         guard resp.ok == true else {
             throw SwitchUpdaterError.ioError(resp.error ?? "读取目录失败")
         }
-        return (resp.entries ?? []).sorted { lhs, rhs in
-            if lhs.isDir != rhs.isDir {
-                return lhs.isDir && !rhs.isDir
-            }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        }
+        return resp.entries ?? []
     }
 
     public func makeDirectory(storageId: UInt32, path: String) async throws {
         try ensureHelperRunning()
-        let resp = try await sendRequest(WireRequest(
+        let resp = try await sendSerializedRequest(WireRequest(
             id: UUID().uuidString,
             cmd: "mkdir",
             storageId: storageId,
@@ -291,33 +315,48 @@ public actor MtpService {
             objectId: nil,
             newName: nil,
             sources: nil,
-            dest: nil
+            dest: nil,
+            props: nil,
+            virtualMtp: nil
         ))
         guard resp.ok == true else {
             throw SwitchUpdaterError.ioError(resp.error ?? "创建文件夹失败")
         }
     }
 
-    public func deleteObject(storageId: UInt32, objectId: UInt32, path: String) async throws {
+    public func deleteObjectsBatch(
+        storageId: UInt32,
+        entries: [MtpFileEntry],
+        onProgress: @escaping @Sendable (MtpTransferProgress) async -> Void
+    ) async throws {
         try ensureHelperRunning()
-        let resp = try await sendRequest(WireRequest(
+        activeProgressHandler = onProgress
+        defer { activeProgressHandler = nil }
+
+        let props = entries.map { FilePropWire(objectId: $0.objectId, fullPath: $0.fullPath) }
+        let resp = try await sendSerializedRequest(WireRequest(
             id: UUID().uuidString,
-            cmd: "rm",
+            cmd: "rmBatch",
             storageId: storageId,
-            path: path,
-            objectId: objectId,
+            path: nil,
+            objectId: nil,
             newName: nil,
             sources: nil,
-            dest: nil
+            dest: nil,
+            props: props,
+            virtualMtp: nil
         ))
+        if resp.cancelled == true {
+            throw CancellationError()
+        }
         guard resp.ok == true else {
-            throw SwitchUpdaterError.ioError(resp.error ?? "删除失败")
+            throw SwitchUpdaterError.ioError(resp.error ?? "批量删除失败")
         }
     }
 
     public func renameObject(storageId: UInt32, objectId: UInt32, path: String, newName: String) async throws {
         try ensureHelperRunning()
-        let resp = try await sendRequest(WireRequest(
+        let resp = try await sendSerializedRequest(WireRequest(
             id: UUID().uuidString,
             cmd: "rename",
             storageId: storageId,
@@ -325,7 +364,9 @@ public actor MtpService {
             objectId: objectId,
             newName: newName,
             sources: nil,
-            dest: nil
+            dest: nil,
+            props: nil,
+            virtualMtp: nil
         ))
         guard resp.ok == true else {
             throw SwitchUpdaterError.ioError(resp.error ?? "重命名失败")
@@ -336,13 +377,14 @@ public actor MtpService {
         storageId: UInt32,
         sources: [String],
         dest: String,
+        isVirtualInstallStorage: Bool,
         onProgress: @escaping @Sendable (MtpTransferProgress) async -> Void
     ) async throws {
         try ensureHelperRunning()
         activeProgressHandler = onProgress
         defer { activeProgressHandler = nil }
 
-        let resp = try await sendRequest(WireRequest(
+        let resp = try await sendSerializedRequest(WireRequest(
             id: UUID().uuidString,
             cmd: "upload",
             storageId: storageId,
@@ -350,7 +392,9 @@ public actor MtpService {
             objectId: nil,
             newName: nil,
             sources: sources,
-            dest: dest
+            dest: dest,
+            props: nil,
+            virtualMtp: isVirtualInstallStorage
         ))
         if resp.cancelled == true {
             throw CancellationError()
@@ -370,7 +414,7 @@ public actor MtpService {
         activeProgressHandler = onProgress
         defer { activeProgressHandler = nil }
 
-        let resp = try await sendRequest(WireRequest(
+        let resp = try await sendSerializedRequest(WireRequest(
             id: UUID().uuidString,
             cmd: "download",
             storageId: storageId,
@@ -378,7 +422,9 @@ public actor MtpService {
             objectId: nil,
             newName: nil,
             sources: sources,
-            dest: destDir
+            dest: destDir,
+            props: nil,
+            virtualMtp: nil
         ))
         if resp.cancelled == true {
             throw CancellationError()
@@ -398,7 +444,9 @@ public actor MtpService {
             objectId: nil,
             newName: nil,
             sources: nil,
-            dest: nil
+            dest: nil,
+            props: nil,
+            virtualMtp: nil
         )
         if let data = try? JSONEncoder().encode(cancelReq) {
             var line = data
@@ -417,7 +465,9 @@ public actor MtpService {
                 objectId: nil,
                 newName: nil,
                 sources: nil,
-                dest: nil
+                dest: nil,
+                props: nil,
+                virtualMtp: nil
             )
             if let data = try? JSONEncoder().encode(quitReq) {
                 var line = data
@@ -426,6 +476,25 @@ public actor MtpService {
             }
         }
         cleanupProcess()
+    }
+
+    private func acquireRequestSlot() async {
+        if !isRequestInFlight {
+            isRequestInFlight = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            requestWaiters.append(continuation)
+        }
+    }
+
+    private func releaseRequestSlot() {
+        if !requestWaiters.isEmpty {
+            let next = requestWaiters.removeFirst()
+            next.resume()
+        } else {
+            isRequestInFlight = false
+        }
     }
 
     private func ensureHelperRunning() throws {
@@ -447,19 +516,39 @@ public actor MtpService {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
-        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            guard let self else { return }
-            Task {
-                await self.handleStdoutChunk(chunk)
+        // Strict FIFO serial line reader on dedicated DispatchQueue (prevents chunk reordering deadlocks)
+        let lineStream = AsyncStream<Data> { continuation in
+            let readHandle = outPipe.fileHandleForReading
+            let queue = DispatchQueue(label: "local.baimochen.SwitchUpdater.mtpStdoutReader")
+            queue.async {
+                var buffer = Data()
+                while true {
+                    let chunk = readHandle.availableData
+                    if chunk.isEmpty {
+                        if !buffer.isEmpty {
+                            continuation.yield(buffer)
+                            buffer.removeAll()
+                        }
+                        continuation.finish()
+                        break
+                    }
+                    buffer.append(chunk)
+                    while let nlIdx = buffer.firstIndex(of: 0x0A) {
+                        let line = buffer.subdata(in: 0..<nlIdx)
+                        buffer.removeSubrange(0...nlIdx)
+                        if !line.isEmpty {
+                            continuation.yield(line)
+                        }
+                    }
+                }
             }
         }
 
-        proc.terminationHandler = { [weak self] _ in
-            guard let self else { return }
-            Task {
-                await self.handleProcessTerminated()
+        readerTask = Task { [weak self] in
+            for await lineData in lineStream {
+                await self?.handleStdoutLine(lineData)
             }
+            await self?.handleProcessTerminated()
         }
 
         try proc.run()
@@ -467,11 +556,11 @@ public actor MtpService {
         self.stdinHandle = inPipe.fileHandleForWriting
     }
 
-    private func sendRequest(_ request: WireRequest) async throws -> WireResponse {
-        guard pendingContinuation == nil else {
-            throw SwitchUpdaterError.ioError("已有 MTP 操作正在进行中")
-        }
-        guard let stdinHandle else {
+    private func sendSerializedRequest(_ request: WireRequest) async throws -> WireResponse {
+        await acquireRequestSlot()
+        defer { releaseRequestSlot() }
+
+        guard let stdinHandle, process?.isRunning == true else {
             throw SwitchUpdaterError.ioError("MTP 后台通道未就绪")
         }
 
@@ -480,68 +569,62 @@ public actor MtpService {
         line.append(0x0A)
 
         return try await withCheckedThrowingContinuation { continuation in
-            self.pendingContinuation = continuation
+            self.pendingContinuations[request.id] = continuation
             do {
                 try stdinHandle.write(contentsOf: line)
             } catch {
-                self.pendingContinuation = nil
+                self.pendingContinuations.removeValue(forKey: request.id)
                 continuation.resume(throwing: SwitchUpdaterError.ioError("发送指令失败：\(error.localizedDescription)"))
             }
         }
     }
 
-    private func handleStdoutChunk(_ chunk: Data) async {
-        if chunk.isEmpty {
+    private func handleStdoutLine(_ lineData: Data) async {
+        guard let resp = try? JSONDecoder().decode(WireResponse.self, from: lineData) else {
             return
         }
-        readBuffer.append(chunk)
-        while let newlineIndex = readBuffer.firstIndex(of: 0x0A) {
-            let lineData = readBuffer.subdata(in: 0..<newlineIndex)
-            readBuffer.removeSubrange(0...newlineIndex)
-            guard !lineData.isEmpty,
-                  let resp = try? JSONDecoder().decode(WireResponse.self, from: lineData) else {
-                continue
+        if resp.type == "ack" {
+            return
+        }
+        if resp.type == "progress" {
+            if let handler = activeProgressHandler {
+                let progress = MtpTransferProgress(
+                    fileName: resp.fileName ?? "",
+                    sentBytes: resp.sentBytes ?? 0,
+                    totalBytes: resp.totalBytes ?? 0,
+                    percent: resp.percent ?? 0,
+                    speedMBps: resp.speedMBps ?? 0,
+                    filesSent: resp.filesSent ?? 0,
+                    totalFiles: resp.totalFiles ?? 0
+                )
+                await handler(progress)
             }
-            if resp.type == "ack" {
-                continue
-            }
-            if resp.type == "progress" {
-                if let handler = activeProgressHandler {
-                    let progress = MtpTransferProgress(
-                        fileName: resp.fileName ?? "",
-                        sentBytes: resp.sentBytes ?? 0,
-                        totalBytes: resp.totalBytes ?? 0,
-                        percent: resp.percent ?? 0,
-                        speedMBps: resp.speedMBps ?? 0,
-                        filesSent: resp.filesSent ?? 0,
-                        totalFiles: resp.totalFiles ?? 0
-                    )
-                    await handler(progress)
-                }
-                continue
-            }
-            if let cont = pendingContinuation {
-                pendingContinuation = nil
-                cont.resume(returning: resp)
-            }
+            return
+        }
+        if let reqID = resp.id, let cont = pendingContinuations.removeValue(forKey: reqID) {
+            cont.resume(returning: resp)
+        } else if resp.id == nil, let firstKey = pendingContinuations.keys.first,
+                  let cont = pendingContinuations.removeValue(forKey: firstKey) {
+            cont.resume(returning: resp)
         }
     }
 
     private func handleProcessTerminated() {
-        if let cont = pendingContinuation {
-            pendingContinuation = nil
+        let drained = pendingContinuations
+        pendingContinuations.removeAll()
+        for (_, cont) in drained {
             cont.resume(throwing: SwitchUpdaterError.ioError("MTP 后台服务意外退出或连接断开"))
         }
         cleanupProcess()
     }
 
     private func cleanupProcess() {
-        process?.standardOutput = nil
+        readerTask?.cancel()
+        readerTask = nil
         if let proc = process, proc.isRunning {
             proc.terminate()
         }
         process = nil
         stdinHandle = nil
-        readBuffer.removeAll()
     }
 }

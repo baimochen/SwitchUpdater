@@ -3,8 +3,8 @@ import Foundation
 import SwitchUpdaterCore
 
 enum SidebarTab: String, CaseIterable, Identifiable {
-    case update = "一键更新"
-    case mtp = "DBI / MTP 传输"
+    case update = "大气层更新"
+    case mtp = "DBI / MTP 文件管理"
     case cleaner = "清理与修复"
     case logs = "操作日志"
 
@@ -90,14 +90,18 @@ final class AppViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var logs: [LogEntry] = []
 
-    // MTP / DBI state
+    // MTP / DBI Finder-style state
     @Published var usbConflicts: [USBConflictProcess] = []
     @Published var mtpDevice: MtpDeviceSummary?
     @Published var mtpStorages: [MtpStorageItem] = []
     @Published var selectedMtpStorageID: UInt32?
     @Published var mtpCurrentPath: String = "/"
     @Published var mtpEntries: [MtpFileEntry] = []
-    @Published var selectedMtpEntryID: String?
+    @Published var selectedMtpEntryIDs: Set<String> = []
+    @Published var mtpSearchQuery: String = ""
+    @Published var mtpSortOrder: [KeyPathComparator<MtpFileEntry>] = [
+        KeyPathComparator(\MtpFileEntry.name, order: .forward)
+    ]
     @Published var mtpQueue: [MtpTransferTaskItem] = []
     @Published var mtpActiveProgress: MtpTransferProgress?
     @Published var isMtpConnecting = false
@@ -107,6 +111,8 @@ final class AppViewModel: ObservableObject {
     @Published var mtpStatusMessage = "请先在 Switch 上打开 DBI → Run MTP responder，并用数据线直连 Mac。"
     @Published var showNewMtpFolderSheet = false
     @Published var renameTargetEntry: MtpFileEntry?
+    @Published var pendingDeleteEntries: [MtpFileEntry] = []
+    @Published var showDeleteMtpConfirmAlert = false
 
     private let sdService = SDCardService()
     private let prepService = PackagePreparationService()
@@ -136,8 +142,48 @@ final class AppViewModel: ObservableObject {
         mtpStorages.first(where: { $0.id == selectedMtpStorageID })
     }
 
-    var selectedMtpEntry: MtpFileEntry? {
-        mtpEntries.first(where: { $0.id == selectedMtpEntryID })
+    var filteredSortedMtpEntries: [MtpFileEntry] {
+        let query = mtpSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered: [MtpFileEntry]
+        if query.isEmpty {
+            filtered = mtpEntries
+        } else {
+            filtered = mtpEntries.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        }
+        return filtered.sorted { lhs, rhs in
+            if lhs.isDir != rhs.isDir {
+                return lhs.isDir && !rhs.isDir
+            }
+            for comparator in mtpSortOrder {
+                let result = comparator.compare(lhs, rhs)
+                if result != .orderedSame {
+                    return result == .orderedAscending
+                }
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    var selectedMtpEntries: [MtpFileEntry] {
+        mtpEntries.filter { selectedMtpEntryIDs.contains($0.id) }
+    }
+
+    var selectedMtpTotalBytes: Int64 {
+        selectedMtpEntries.filter { !$0.isDir }.reduce(0) { $0 + max(0, $1.size) }
+    }
+
+    var mtpBreadcrumbs: [(title: String, path: String)] {
+        var crumbs: [(String, String)] = [(selectedMtpStorage?.displayName ?? "根目录", "/")]
+        let parts = mtpCurrentPath
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .split(separator: "/")
+            .map(String.init)
+        var running = ""
+        for part in parts {
+            running += "/\(part)"
+            crumbs.append((part, running))
+        }
+        return crumbs
     }
 
     var sourcesConfigPath: String {
@@ -170,7 +216,7 @@ final class AppViewModel: ObservableObject {
 
     init() {
         loadPackSources()
-        appendLog(.info, "应用已启动，正在持续监听 Switch SD 卡与 USB 状态。")
+        appendLog(.info, "Switch 助手已启动，正在持续监听 Switch SD 卡与 USB 状态。")
         setupContinuousVolumeDetection()
         Task {
             await refreshVolumes(logIfEmpty: true)
@@ -680,7 +726,7 @@ final class AppViewModel: ObservableObject {
         preserveItems[idx].isSelected = isSelected
     }
 
-    // MARK: - MTP / Switch DBI Client
+    // MARK: - MTP / Switch DBI Finder-style Client
 
     func scanUSBConflicts() async {
         usbConflicts = await MtpService.scanConflictingUSBProcesses()
@@ -708,7 +754,8 @@ final class AppViewModel: ObservableObject {
                 mtpStorages = storages
                 selectedMtpStorageID = storages.first?.id
                 mtpCurrentPath = "/"
-                selectedMtpEntryID = nil
+                mtpSearchQuery = ""
+                selectedMtpEntryIDs.removeAll()
                 isMtpConnecting = false
                 mtpStatusMessage = "已连接：\(device.displayTitle)"
                 appendLog(.success, "MTP 已连接：\(device.displayTitle)，识别到 \(storages.count) 个存储分区。")
@@ -718,6 +765,7 @@ final class AppViewModel: ObservableObject {
                 mtpDevice = nil
                 mtpStorages = []
                 mtpEntries = []
+                selectedMtpEntryIDs.removeAll()
                 mtpStatusMessage = "连接失败：\(error.localizedDescription)"
                 presentError(error)
             }
@@ -731,8 +779,9 @@ final class AppViewModel: ObservableObject {
             mtpStorages = []
             selectedMtpStorageID = nil
             mtpEntries = []
+            selectedMtpEntryIDs.removeAll()
             mtpCurrentPath = "/"
-            selectedMtpEntryID = nil
+            mtpSearchQuery = ""
             mtpStatusMessage = "已断开 MTP 并释放 USB 句柄。"
             appendLog(.info, "已断开 MTP 连接。")
         }
@@ -741,7 +790,8 @@ final class AppViewModel: ObservableObject {
     func selectMtpStorage(id: UInt32) {
         selectedMtpStorageID = id
         mtpCurrentPath = "/"
-        selectedMtpEntryID = nil
+        mtpSearchQuery = ""
+        selectedMtpEntryIDs.removeAll()
         Task {
             await refreshMtpDirectory()
         }
@@ -750,22 +800,32 @@ final class AppViewModel: ObservableObject {
     func refreshMtpDirectory() async {
         guard let sid = selectedMtpStorageID, mtpDevice != nil else {
             mtpEntries = []
+            selectedMtpEntryIDs.removeAll()
             return
         }
         isMtpListing = true
         defer { isMtpListing = false }
         do {
-            mtpEntries = try await mtpService.listDirectory(storageId: sid, path: mtpCurrentPath)
+            let entries = try await mtpService.listDirectory(storageId: sid, path: mtpCurrentPath)
+            mtpEntries = entries
+            let validIDs = Set(entries.map(\.id))
+            selectedMtpEntryIDs = selectedMtpEntryIDs.intersection(validIDs)
         } catch {
             mtpEntries = []
+            selectedMtpEntryIDs.removeAll()
             appendLog(.warning, "读取 MTP 目录 \(mtpCurrentPath) 失败：\(error.localizedDescription)")
         }
     }
 
     func navigateMtp(to entry: MtpFileEntry) {
         guard entry.isDir else { return }
-        mtpCurrentPath = entry.fullPath
-        selectedMtpEntryID = nil
+        navigateMtpToPath(entry.fullPath)
+    }
+
+    func navigateMtpToPath(_ path: String) {
+        mtpCurrentPath = path.isEmpty ? "/" : path
+        mtpSearchQuery = ""
+        selectedMtpEntryIDs.removeAll()
         Task {
             await refreshMtpDirectory()
         }
@@ -778,11 +838,15 @@ final class AppViewModel: ObservableObject {
         if !parts.isEmpty {
             parts.removeLast()
         }
-        mtpCurrentPath = parts.isEmpty ? "/" : "/" + parts.joined(separator: "/")
-        selectedMtpEntryID = nil
-        Task {
-            await refreshMtpDirectory()
-        }
+        navigateMtpToPath(parts.isEmpty ? "/" : "/" + parts.joined(separator: "/"))
+    }
+
+    func selectAllMtpEntries() {
+        selectedMtpEntryIDs = Set(filteredSortedMtpEntries.map(\.id))
+    }
+
+    func deselectAllMtpEntries() {
+        selectedMtpEntryIDs.removeAll()
     }
 
     func createMtpFolder(name: String) {
@@ -800,20 +864,35 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    func deleteMtpEntry(_ entry: MtpFileEntry) {
-        guard let sid = selectedMtpStorageID else { return }
-        Task {
-            do {
-                try await mtpService.deleteObject(storageId: sid, objectId: entry.objectId, path: entry.fullPath)
-                if selectedMtpEntryID == entry.id {
-                    selectedMtpEntryID = nil
-                }
-                appendLog(.info, "已删除 MTP 项目：\(entry.name)")
-                await refreshMtpDirectory()
-            } catch {
-                presentError(error)
-            }
-        }
+    func requestDeleteSelectedMtpEntries() {
+        let targets = selectedMtpEntries
+        guard !targets.isEmpty else { return }
+        pendingDeleteEntries = targets
+        showDeleteMtpConfirmAlert = true
+    }
+
+    func requestDeleteMtpEntries(_ entries: [MtpFileEntry]) {
+        guard !entries.isEmpty else { return }
+        pendingDeleteEntries = entries
+        showDeleteMtpConfirmAlert = true
+    }
+
+    func confirmDeletePendingMtpEntries() {
+        let targets = pendingDeleteEntries
+        pendingDeleteEntries = []
+        showDeleteMtpConfirmAlert = false
+        guard !targets.isEmpty, let sid = selectedMtpStorageID else { return }
+
+        let title = targets.count == 1 ? targets[0].name : "批量删除 \(targets.count) 项"
+        let taskItem = MtpTransferTaskItem(
+            kind: .delete,
+            title: title,
+            storageId: sid,
+            deleteEntries: targets
+        )
+        mtpQueue.append(taskItem)
+        appendLog(.info, "已加入批量删除队列：\(targets.count) 项")
+        processMtpQueueIfNeeded()
     }
 
     func renameMtpEntry(_ entry: MtpFileEntry, newName: String) {
@@ -858,22 +937,31 @@ final class AppViewModel: ObservableObject {
         }
 
         let dest = mtpCurrentPath
-        for url in cleanURLs {
-            let item = MtpTransferTaskItem(
-                kind: .upload,
-                title: url.lastPathComponent,
-                storageId: sid,
-                sources: [url.path],
-                destination: dest
-            )
-            mtpQueue.append(item)
-        }
-        appendLog(.info, "已加入上传队列 \(cleanURLs.count) 项，目标：\(selectedMtpStorage?.displayName ?? "")\(dest)")
+        let isVirtual = selectedMtpStorage?.isDBIVirtualInstallStorage ?? false
+        let title = cleanURLs.count == 1
+            ? cleanURLs[0].lastPathComponent
+            : "批量上传 \(cleanURLs.count) 项（\(cleanURLs.prefix(2).map(\.lastPathComponent).joined(separator: "、"))...）"
+
+        // Batch all dropped/selected items into one cached-directory upload command (avoids repeated MTP tree walks)
+        let item = MtpTransferTaskItem(
+            kind: .upload,
+            title: title,
+            storageId: sid,
+            sources: cleanURLs.map(\.path),
+            destination: dest,
+            isVirtualInstallStorage: isVirtual
+        )
+        mtpQueue.append(item)
+        appendLog(.info, "已加入批量上传队列：\(cleanURLs.count) 项 → \(selectedMtpStorage?.displayName ?? "")\(dest)")
         processMtpQueueIfNeeded()
     }
 
-    func downloadMtpEntry(_ entry: MtpFileEntry) {
-        guard let sid = selectedMtpStorageID, mtpDevice != nil else { return }
+    func downloadSelectedMtpEntries() {
+        downloadMtpEntries(selectedMtpEntries)
+    }
+
+    func downloadMtpEntries(_ entries: [MtpFileEntry]) {
+        guard !entries.isEmpty, let sid = selectedMtpStorageID, mtpDevice != nil else { return }
         let panel = NSOpenPanel()
         panel.title = "选择保存到 Mac 的目标文件夹"
         panel.canChooseFiles = false
@@ -881,20 +969,21 @@ final class AppViewModel: ObservableObject {
         panel.allowsMultipleSelection = false
 
         guard panel.runModal() == .OK, let destURL = panel.url else { return }
+        let title = entries.count == 1 ? entries[0].name : "批量下载 \(entries.count) 项"
         let taskItem = MtpTransferTaskItem(
             kind: .download,
-            title: entry.name,
+            title: title,
             storageId: sid,
-            sources: [entry.fullPath],
+            sources: entries.map(\.fullPath),
             destination: destURL.path
         )
         mtpQueue.append(taskItem)
-        appendLog(.info, "已加入下载队列：\(entry.name) → \(destURL.path)")
+        appendLog(.info, "已加入下载队列：\(title) → \(destURL.path)")
         processMtpQueueIfNeeded()
     }
 
     func cancelActiveMtpTransfer() {
-        mtpStatusMessage = "正在取消传输并安全重置 DBI 会话..."
+        mtpStatusMessage = "正在取消任务并安全重置 DBI 会话..."
         Task {
             await mtpService.cancelActiveTransfer()
         }
@@ -927,7 +1016,8 @@ final class AppViewModel: ObservableObject {
                         try await self.mtpService.upload(
                             storageId: taskItem.storageId,
                             sources: taskItem.sources,
-                            dest: taskItem.destination
+                            dest: taskItem.destination,
+                            isVirtualInstallStorage: taskItem.isVirtualInstallStorage
                         ) { prog in
                             await MainActor.run {
                                 self.mtpActiveProgress = prog
@@ -938,6 +1028,15 @@ final class AppViewModel: ObservableObject {
                             storageId: taskItem.storageId,
                             sources: taskItem.sources,
                             destDir: taskItem.destination
+                        ) { prog in
+                            await MainActor.run {
+                                self.mtpActiveProgress = prog
+                            }
+                        }
+                    case .delete:
+                        try await self.mtpService.deleteObjectsBatch(
+                            storageId: taskItem.storageId,
+                            entries: taskItem.deleteEntries
                         ) { prog in
                             await MainActor.run {
                                 self.mtpActiveProgress = prog
@@ -955,15 +1054,15 @@ final class AppViewModel: ObservableObject {
                         self.mtpQueue[latestIdx].status = .cancelled
                         self.mtpQueue[latestIdx].errorMessage = "已取消并重置 USB 会话"
                     }
-                    // Cancel remaining pending items so user can reconnect cleanly
                     for pIdx in self.mtpQueue.indices where self.mtpQueue[pIdx].status == .pending {
                         self.mtpQueue[pIdx].status = .cancelled
                     }
                     self.mtpDevice = nil
                     self.mtpStorages = []
                     self.mtpEntries = []
-                    self.mtpStatusMessage = "已取消传输并重置 DBI 会话，请重新点击「连接 MTP」。"
-                    self.appendLog(.warning, "已取消传输：\(taskItem.title)，USB 会话已安全重置。")
+                    self.selectedMtpEntryIDs.removeAll()
+                    self.mtpStatusMessage = "已取消操作并重置 DBI 会话，请重新点击「连接 MTP」。"
+                    self.appendLog(.warning, "已取消操作：\(taskItem.title)，USB 会话已安全重置。")
                     break
                 } catch {
                     if let latestIdx = self.mtpQueue.firstIndex(where: { $0.id == taskItem.id }) {
@@ -976,7 +1075,7 @@ final class AppViewModel: ObservableObject {
             }
 
             if self.mtpDevice != nil && !self.mtpQueue.contains(where: { $0.status == .cancelled || $0.status == .failed }) {
-                self.mtpStatusMessage = "传输全部完成（已连接：\(self.mtpDevice?.displayTitle ?? "MTP")）"
+                self.mtpStatusMessage = "全部任务完成（已连接：\(self.mtpDevice?.displayTitle ?? "MTP")）"
             }
         }
     }

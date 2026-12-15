@@ -1,6 +1,6 @@
-# 大气层更新助手（SwitchUpdater）
+# Switch 助手（SwitchUpdater）
 
-一款专为 **macOS（Apple Silicon / Intel）** 打造的原生 SwiftUI 应用，集成了 **Switch 大气层无污染更新**、**SD 卡 macOS 垃圾清理** 与 **轻量原生中文 DBI / MTP 文件传输安装客户端**。
+一款专为 **macOS（Apple Silicon / Intel）** 打造的原生 SwiftUI 应用，集成了 **Switch 大气层无污染更新**、**SD 卡 macOS 垃圾清理** 与 **访达风格原生中文 DBI / MTP 文件管理与安装客户端**。
 
 ---
 
@@ -15,7 +15,7 @@
 2. **Mac 原生不支持 MTP，连 Switch DBI 麻烦**
    * macOS 访达原生不挂载 MTP 设备；常规商业工具较重或收费，而旧工具常因后台 `PTPCamera` / 网盘同步进程抢占 USB 接口，以及 Finder 自动写入隐藏文件/预读探测导致 DBI 卡死或大文件传输中断。
 
-**大气层更新助手** 将这两套流程整合为一个原生 macOS 客户端（主体仅约 5 MB），从底层彻底规避 macOS 的文件与 USB 兼容坑。
+**Switch 助手** 将这两套流程整合为一个原生 macOS 客户端（主体仅约 5 MB），从底层彻底规避 macOS 的文件与 USB 兼容坑。
 
 ---
 
@@ -36,15 +36,20 @@
   * 原始字节无属性写入，部署后通过 POSIX `opendir` / `readdir` 底层遍历全卡清除 `._*`、`.DS_Store`、`__MACOSX`、`.Trashes`、`.Spotlight-V100` 等垃圾文件（不依赖会被系统隐藏过滤的 `FileManager`）。
   * 执行 `dot_clean -m`、`xattr -cr`（仅作用于 CFW 目录，不干扰 `Nintendo`/`emuMMC`）、`sync` 刷盘，并支持一键安全推出 SD 卡。
 
-### 2. 原生中文 DBI / MTP 传输客户端
+### 2. 访达风格原生中文 DBI / MTP 文件管理客户端
 基于 **SwiftUI + Go `go-mtpx` + 静态链接 `libusb-1.0`** 实现（独立子进程 `switch-mtp-helper`）：
+* **类访达（Finder）交互体验**：
+  * 原生多列表格视图（名称 / 大小 / 类型 / 修改日期，支持点击表头排序）。
+  * 支持 **`⌘A` 全选**、`Shift` 连选、`⌘` 多选、面包屑路径跳转、当前目录实时筛选、双击打开文件夹/下载、右键菜单与键盘快捷键（`⌫` 批量删除、`⇧⌘N` 新建文件夹、`⌘R` 刷新）。
+* **批量操作稳定性优化**：
+  * 底层采用目录 ObjectID 缓存与同目录文件索引缓存，**批量导入几十/上百个文件时无需反复遍历树状路径**，避免 DBI 卡顿。
+  * 采用严格串行 FIFO 命令队列与独立串口行读取线程，**连续快速删除或批量删除（`rmBatch`）不锁死**。
 * **USB 抢占进程检测与释放**：自动扫描 `PTPCamera`、旧版 `Android File Transfer`、Dropbox、Google Drive、OneDrive 等可能占用 USB 的进程，支持一键结束占用。
 * **针对 Switch DBI 的专门适配**：
   * 自动识别 DBI 虚拟安装分区（如 `MicroSD install`、`NAND install`、`Installed games`）。
   * 严格过滤 `.DS_Store` 与 `._*` 隐藏文件，绝不发送给 DBI。
   * 浏览目录使用非递归单层请求，禁用预读探测；传输超时提升至 `60s`，支持 `>4GB` 大文件流式安装。
   * 支持队列管理、实时速率（`MB/s`）显示，以及**安全取消传输（即时中止并重置 USB/DBI 会话）**。
-* **常规文件操作**：目录浏览、返回上级、新建文件夹、重命名、删除、拖拽批量上传、下载到 Mac。
 
 ### 3. 独立清理与修复工具箱
 * 不更新系统时，也可随时对 Switch SD 卡执行“仅清理 `._*` / `.DS_Store` 与扩展属性”并安全推出。
@@ -135,8 +140,8 @@ swift test -Xswiftc -load-plugin-library -Xswiftc /Library/Developer/CommandLine
 ./scripts/build_app.sh
 
 # 3. 安装到应用程序目录
-rm -rf "/Applications/大气层更新助手.app"
-ditto "dist/大气层更新助手.app" "/Applications/大气层更新助手.app"
+rm -rf "/Applications/Switch 助手.app"
+ditto "dist/Switch 助手.app" "/Applications/Switch 助手.app"
 ```
 
 ---

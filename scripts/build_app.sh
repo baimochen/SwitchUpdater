@@ -3,7 +3,7 @@ set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="SwitchUpdater"
-DISPLAY_NAME="大气层更新助手"
+DISPLAY_NAME="Switch 助手"
 BUNDLE_DIR="$PROJECT_DIR/dist/${DISPLAY_NAME}.app"
 RAW_ICON="$PROJECT_DIR/assets/icon_raw.jpg"
 
