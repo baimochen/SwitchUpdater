@@ -5,7 +5,9 @@ import SwitchUpdaterCore
 enum SidebarTab: String, CaseIterable, Identifiable {
     case update = "大气层更新"
     case mtp = "DBI / MTP 文件管理"
-    case cleaner = "清理与修复"
+    case themes = "主题中心"
+    case cleaner = "诊断、备份与清理"
+    case mcp = "MCP 服务"
     case logs = "操作日志"
 
     var id: String { rawValue }
@@ -14,7 +16,9 @@ enum SidebarTab: String, CaseIterable, Identifiable {
         switch self {
         case .update: return "arrow.triangle.2.circlepath.circle"
         case .mtp: return "cable.connector"
-        case .cleaner: return "sparkles"
+        case .themes: return "paintpalette"
+        case .cleaner: return "stethoscope"
+        case .mcp: return "point.3.connected.trianglepath.dotted"
         case .logs: return "doc.text.magnifyingglass"
         }
     }
@@ -74,6 +78,7 @@ final class AppViewModel: ObservableObject {
     @Published var isFetchingReleases = false
 
     // Options
+    @Published var createSnapshotBeforeUpdate = true
     @Published var preserveHekateIPLConfig = false
     @Published var preserveAtmosphereHosts = false
     @Published var cleanJunkAfterDeploy = true
@@ -89,6 +94,32 @@ final class AppViewModel: ObservableObject {
     @Published var lastSuccessMessage: String?
     @Published var errorMessage: String?
     @Published var logs: [LogEntry] = []
+
+    // Snapshots & Crash Report Diagnostics
+    @Published var snapshots: [SnapshotInfo] = []
+    @Published var pendingRestoreSnapshot: SnapshotInfo?
+    @Published var showRestoreSnapshotConfirm = false
+    @Published var crashReports: [CrashReportItem] = []
+    @Published var erptReportCount = 0
+    @Published var isScanningCrashes = false
+    @Published var selectedCrashReportForDetail: CrashReportItem?
+
+    // Theme Center
+    @Published var themeSources: [ThemeSourceDefinition] = []
+    @Published var selectedThemeSourceID: String?
+    @Published var themeTargetFilter: SwitchThemeTargetFilter = .all
+    @Published var themeSearchQuery = ""
+    @Published var themePage = 1
+    @Published var themeItems: [SwitchThemeItem] = []
+    @Published var isLoadingThemes = false
+    @Published var isInstallingTheme = false
+    @Published var selectedThemeForPreview: SwitchThemeItem?
+    @Published var showAddThemeSourceSheet = false
+    @Published var themeStatusBanner: String?
+
+    // MCP Status
+    @Published var mcpVerificationOutput: String?
+    @Published var isVerifyingMCP = false
 
     // MTP / DBI Finder-style state
     @Published var usbConflicts: [USBConflictProcess] = []
@@ -119,6 +150,10 @@ final class AppViewModel: ObservableObject {
     private let githubService = GitHubReleaseService()
     private let deployService = DeploymentService()
     private let sourceStore = PackSourceStore()
+    private let snapshotService = SnapshotService()
+    private let crashService = CrashReportService()
+    private let themeStore = ThemeSourceStore()
+    private let themeService = ThemeService()
     private let mtpService = MtpService()
     private let stageCleanup = TempStageCleanup()
     private var mtpQueueTask: Task<Void, Never>?
@@ -133,6 +168,10 @@ final class AppViewModel: ObservableObject {
 
     var selectedPackAsset: GitHubAssetInfo? {
         matchedPackAssets.first(where: { $0.id == selectedAssetID }) ?? matchedPackAssets.first
+    }
+
+    var selectedThemeSource: ThemeSourceDefinition? {
+        themeSources.first(where: { $0.id == selectedThemeSourceID })
     }
 
     var selectedMtpStorage: MtpStorageItem? {
@@ -191,6 +230,42 @@ final class AppViewModel: ObservableObject {
         PackSourceStore.guideMarkdown(configPath: sourceStore.configFileURL.path)
     }
 
+    var themeSourcesConfigPath: String {
+        themeStore.configFileURL.path
+    }
+
+    var mcpExecutablePath: String {
+        if let bundleExecDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            let bundled = bundleExecDir.appendingPathComponent("switch-helper-mcp")
+            if FileManager.default.isExecutableFile(atPath: bundled.path) {
+                return bundled.path
+            }
+        }
+        return "/Applications/Switch 助手.app/Contents/MacOS/switch-helper-mcp"
+    }
+
+    var mcpServerExists: Bool {
+        FileManager.default.isExecutableFile(atPath: mcpExecutablePath)
+    }
+
+    var mcpConfigSnippetJSON: String {
+        """
+        {
+          "mcpServers": {
+            "switch-helper": {
+              "command": "\(mcpExecutablePath)",
+              "args": []
+            }
+          }
+        }
+        """
+    }
+
+    var hasLocalNXThemesInstallerInDownloads: Bool {
+        let p = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads/NXThemesInstaller.nro").path
+        return FileManager.default.fileExists(atPath: p)
+    }
+
     var canPreparePlan: Bool {
         guard selectedVolume != nil, !isBusy else { return false }
         switch sourceMode {
@@ -213,6 +288,8 @@ final class AppViewModel: ObservableObject {
 
     init() {
         loadPackSources()
+        loadThemeSources()
+        reloadSnapshots()
         appendLog(.info, "Switch 助手已启动，点击「刷新磁盘」即可检测连接的 Switch SD 卡。")
         Task {
             await refreshVolumes(logIfEmpty: true)
@@ -227,6 +304,8 @@ final class AppViewModel: ObservableObject {
             await service.shutdown()
         }
     }
+
+    // MARK: - Pack Sources
 
     func loadPackSources() {
         do {
@@ -349,9 +428,10 @@ final class AppViewModel: ObservableObject {
         appendLog(.info, "已从 sources.json 重新加载 \(packSources.count) 个整合包来源。")
     }
 
+    // MARK: - SD Card & Update
+
     func refreshVolumes(logIfEmpty: Bool = false) async {
         let scanned = await sdService.scanMountedVolumes()
-
         let customVolumes = volumes.filter(\.isCustomFolder)
         var merged = scanned
         for custom in customVolumes where !merged.contains(where: { $0.id == custom.id }) {
@@ -379,6 +459,9 @@ final class AppViewModel: ObservableObject {
         lastSuccessMessage = nil
         Task {
             await reloadPreserveItems()
+            if selectedTab == .cleaner {
+                await scanCrashReports()
+            }
         }
     }
 
@@ -573,7 +656,7 @@ final class AppViewModel: ObservableObject {
 
         Task {
             isBusy = true
-            progressValue = 0.05
+            progressValue = 0.03
             statusText = "准备开始更新..."
             defer {
                 isBusy = false
@@ -584,6 +667,20 @@ final class AppViewModel: ObservableObject {
             }
 
             do {
+                var snapshotNote = ""
+                if createSnapshotBeforeUpdate && !plan.itemsToDelete.isEmpty {
+                    statusText = "正在创建旧系统快照（支持一键回滚）..."
+                    let snap = try await snapshotService.createSnapshot(
+                        from: plan.targetVolume.url,
+                        volumeName: plan.targetVolume.name,
+                        itemsToBackup: plan.itemsToDelete,
+                        note: "更新前自动备份"
+                    )
+                    reloadSnapshots()
+                    snapshotNote = " 已自动备份旧版快照（\(formatBytes(snap.totalBytes))）。"
+                    appendLog(.info, "已创建更新前快照：\(snap.id)（\(snap.backedUpItems.joined(separator: "、"))）")
+                }
+
                 let options = currentDeploymentOptions()
                 let cleanSummary = try await deployService.executeUpdate(
                     plan: plan,
@@ -595,7 +692,7 @@ final class AppViewModel: ObservableObject {
                     }
                 }
 
-                var msg = "更新成功！已保留 \(plan.itemsToPreserve.joined(separator: "、"))，写入 \(plan.itemsToInstall.count) 个目录/文件。"
+                var msg = "更新成功！已保留 \(plan.itemsToPreserve.joined(separator: "、"))，写入 \(plan.itemsToInstall.count) 个目录/文件。\(snapshotNote)"
                 if let cleanSummary {
                     msg += " 清理了 \(cleanSummary.totalRemoved) 个 Mac 隐藏文件。"
                 }
@@ -677,6 +774,368 @@ final class AppViewModel: ObservableObject {
         guard let idx = preserveItems.firstIndex(where: { $0.id == id }) else { return }
         if preserveItems[idx].isCoreProtected { return }
         preserveItems[idx].isSelected = isSelected
+    }
+
+    // MARK: - Snapshots & Crash Diagnostics
+
+    func reloadSnapshots() {
+        do {
+            snapshots = try snapshotService.listSnapshots()
+        } catch {
+            snapshots = []
+        }
+    }
+
+    func createManualSnapshot() {
+        guard let volume = selectedVolume else { return }
+        Task {
+            isBusy = true
+            statusText = "正在创建系统快照..."
+            progressValue = 0.4
+            defer { isBusy = false }
+
+            do {
+                let items = try sdService.scanPreserveItems(at: volume.url)
+                    .filter { !$0.isCoreProtected }
+                    .map(\.name)
+                let snap = try await snapshotService.createSnapshot(
+                    from: volume.url,
+                    volumeName: volume.name,
+                    itemsToBackup: items,
+                    note: "手动备份"
+                )
+                reloadSnapshots()
+                progressValue = 1.0
+                statusText = "快照创建完成"
+                let msg = "已创建快照（\(formatBytes(snap.totalBytes))），包含 \(snap.backedUpItems.count) 项 CFW 目录/文件。"
+                lastSuccessMessage = msg
+                appendLog(.success, msg)
+            } catch {
+                presentError(error)
+            }
+        }
+    }
+
+    func requestRestoreSnapshot(_ snapshot: SnapshotInfo) {
+        pendingRestoreSnapshot = snapshot
+        showRestoreSnapshotConfirm = true
+    }
+
+    func confirmRestoreSnapshot() {
+        guard let snap = pendingRestoreSnapshot, let volume = selectedVolume else { return }
+        pendingRestoreSnapshot = nil
+        showRestoreSnapshotConfirm = false
+
+        Task {
+            isBusy = true
+            statusText = "正在回滚快照..."
+            progressValue = 0.1
+            defer { isBusy = false }
+
+            do {
+                let preserveNames = Set(preserveItems.filter(\.isSelected).map(\.name))
+                    .union(["emuMMC", "Nintendo"])
+                _ = try await snapshotService.restoreSnapshot(
+                    snap,
+                    to: volume.url,
+                    preserveTopLevelNames: preserveNames
+                ) { ratio, msg in
+                    await MainActor.run {
+                        self.progressValue = ratio
+                        self.statusText = msg
+                    }
+                }
+                await reloadPreserveItems()
+                let msg = "已成功回滚到快照「\(snap.id)」，emuMMC 与 Nintendo 保持不变。"
+                lastSuccessMessage = msg
+                statusText = "回滚完成"
+                appendLog(.success, msg)
+            } catch {
+                presentError(error)
+            }
+        }
+    }
+
+    func deleteSnapshot(_ snapshot: SnapshotInfo) {
+        do {
+            try snapshotService.deleteSnapshot(snapshot)
+            reloadSnapshots()
+            appendLog(.info, "已删除快照：\(snapshot.id)")
+        } catch {
+            presentError(error)
+        }
+    }
+
+    func scanCrashReports() async {
+        guard let volume = selectedVolume else {
+            crashReports = []
+            erptReportCount = 0
+            return
+        }
+        isScanningCrashes = true
+        defer { isScanningCrashes = false }
+
+        do {
+            let result = try crashService.scanCrashReports(at: volume.url)
+            crashReports = result.reports
+            erptReportCount = result.erptReportCount
+            appendLog(.info, "崩溃诊断扫描完成：发现 \(result.reports.count) 份崩溃报告。")
+        } catch {
+            presentError(error)
+        }
+    }
+
+    func disableCrashModule(programID: String) {
+        guard let volume = selectedVolume else { return }
+        do {
+            try crashService.disableModule(programID: programID, at: volume.url)
+            appendLog(.success, "已禁用冲突模块 \(programID)")
+            Task { await scanCrashReports() }
+        } catch {
+            presentError(error)
+        }
+    }
+
+    func removeCrashModule(programID: String) {
+        guard let volume = selectedVolume else { return }
+        do {
+            try crashService.removeModule(programID: programID, at: volume.url)
+            appendLog(.success, "已移除崩溃模块目录 /atmosphere/contents/\(programID)")
+            Task { await scanCrashReports() }
+        } catch {
+            presentError(error)
+        }
+    }
+
+    func clearAllCrashReports() {
+        guard let volume = selectedVolume else { return }
+        do {
+            let count = try crashService.clearAllReports(at: volume.url)
+            appendLog(.info, "已清理 \(count) 份崩溃日志。")
+            Task { await scanCrashReports() }
+        } catch {
+            presentError(error)
+        }
+    }
+
+    // MARK: - Theme Center
+
+    func loadThemeSources() {
+        do {
+            let loaded = try themeStore.loadSources()
+            themeSources = loaded
+            if let current = selectedThemeSourceID, loaded.contains(where: { $0.id == current }) {
+                return
+            }
+            selectedThemeSourceID = loaded.first?.id
+        } catch {
+            themeSources = ThemeSourceStore.builtInSources
+            selectedThemeSourceID = themeSources.first?.id
+        }
+    }
+
+    func selectThemeSource(id: String) {
+        selectedThemeSourceID = id
+        themePage = 1
+        Task {
+            await fetchThemes(resetPage: true)
+        }
+    }
+
+    func fetchThemes(resetPage: Bool = false) async {
+        guard let source = selectedThemeSource else { return }
+        if resetPage {
+            themePage = 1
+        }
+        isLoadingThemes = true
+        themeStatusBanner = nil
+        defer { isLoadingThemes = false }
+
+        do {
+            let list = try await themeService.fetchThemes(
+                source: source,
+                query: themeSearchQuery,
+                page: themePage,
+                limit: 24,
+                targetFilter: themeTargetFilter
+            )
+            themeItems = list
+            appendLog(.info, "主题库「\(source.name)」加载完成：共 \(list.count) 项。")
+        } catch {
+            presentError(error)
+        }
+    }
+
+    func addCustomThemeSource(_ source: ThemeSourceDefinition) {
+        var updated = themeSources
+        updated.append(source)
+        do {
+            try themeStore.saveSources(updated)
+            themeSources = updated
+            selectThemeSource(id: source.id)
+            appendLog(.success, "已添加自定义主题源：\(source.name)")
+        } catch {
+            presentError(error)
+        }
+    }
+
+    func deleteCustomThemeSource(id: String) {
+        let updated = themeSources.filter { $0.id != id }
+        do {
+            try themeStore.saveSources(updated)
+            themeSources = updated
+            if selectedThemeSourceID == id, let first = updated.first {
+                selectThemeSource(id: first.id)
+            }
+        } catch {
+            presentError(error)
+        }
+    }
+
+    func openThemeSourcesConfigInFinder() {
+        do {
+            if !FileManager.default.fileExists(atPath: themeStore.configFileURL.path) {
+                try themeStore.saveSources(themeSources)
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([themeStore.configFileURL])
+        } catch {
+            presentError(error)
+        }
+    }
+
+    func installThemeToSDCard(_ theme: SwitchThemeItem) {
+        guard let volume = selectedVolume else {
+            presentError(SwitchUpdaterError.missingSource("请先选择或刷新连接 Switch SD 卡"))
+            return
+        }
+        isInstallingTheme = true
+        themeStatusBanner = "正在下载并安装主题「\(theme.name)」到 SD 卡..."
+
+        Task {
+            defer { isInstallingTheme = false }
+            do {
+                let dest = try await themeService.installThemeToSDCard(theme, volumeURL: volume.url)
+                let msg = "主题已安装到 \(dest.path)（请在 Switch 相册打开 NXThemes Installer 应用主题）。"
+                themeStatusBanner = msg
+                appendLog(.success, msg)
+            } catch {
+                themeStatusBanner = nil
+                presentError(error)
+            }
+        }
+    }
+
+    func installThemeViaMTP(_ theme: SwitchThemeItem) {
+        guard mtpDevice != nil, let sdStorage = mtpStorages.first(where: { !$0.isDBIVirtualInstallStorage }) ?? mtpStorages.first else {
+            presentError(SwitchUpdaterError.missingSource("请先在「DBI / MTP 文件管理」中连接 Switch MTP"))
+            return
+        }
+        isInstallingTheme = true
+        themeStatusBanner = "正在下载主题并通过 MTP 传输到 Switch /themes/..."
+
+        Task {
+            defer { isInstallingTheme = false }
+            do {
+                let stagedRoot = try await themeService.downloadAndStageTheme(theme)
+                defer { try? FileManager.default.removeItem(at: stagedRoot) }
+                let folders = try FileManager.default.contentsOfDirectory(at: stagedRoot, includingPropertiesForKeys: nil)
+                try await mtpService.upload(
+                    storageId: sdStorage.id,
+                    sources: folders.map(\.path),
+                    dest: "/themes",
+                    isVirtualInstallStorage: false
+                ) { _ in }
+                let msg = "已通过 MTP 将主题「\(theme.name)」上传至 /themes/ 目录！"
+                themeStatusBanner = msg
+                appendLog(.success, msg)
+            } catch {
+                themeStatusBanner = nil
+                presentError(error)
+            }
+        }
+    }
+
+    func installNXThemesInstallerToSD() {
+        guard let volume = selectedVolume else {
+            presentError(SwitchUpdaterError.missingSource("请先在左侧选择或刷新 Switch SD 卡"))
+            return
+        }
+        isInstallingTheme = true
+        themeStatusBanner = "正在部署 NXThemesInstaller.nro 到 /switch/..."
+
+        Task {
+            defer { isInstallingTheme = false }
+            do {
+                let mirror = githubMirrorPrefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "https://ghfast.top/"
+                    : githubMirrorPrefix
+                let dest = try await themeService.installNXThemesInstallerToSDCard(
+                    volumeURL: volume.url,
+                    mirrorPrefix: mirror
+                )
+                let msg = "NXThemesInstaller.nro 已安装到：\(dest.path)"
+                themeStatusBanner = msg
+                appendLog(.success, msg)
+            } catch {
+                themeStatusBanner = nil
+                presentError(error)
+            }
+        }
+    }
+
+    // MARK: - MCP Diagnostics
+
+    func copyMCPConfigToPasteboard() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(mcpConfigSnippetJSON, forType: .string)
+        mcpVerificationOutput = "已复制 MCP JSON 配置到剪贴板，可直接粘贴到 Claude Desktop / Cursor / Antigravity 的 MCP 配置中。"
+    }
+
+    func verifyMCPServer() {
+        guard mcpServerExists else {
+            mcpVerificationOutput = "未找到 MCP 服务程序：\(mcpExecutablePath)"
+            return
+        }
+        isVerifyingMCP = true
+        let execPath = mcpExecutablePath
+
+        Task {
+            defer { isVerifyingMCP = false }
+            let inputLines = """
+            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"SwitchHelperTest","version":"1.0"}}}
+            {"jsonrpc":"2.0","method":"notifications/initialized","params":{}}
+            {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+            """
+            let output = await Task.detached(priority: .userInitiated) {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: execPath)
+                let inPipe = Pipe()
+                let outPipe = Pipe()
+                proc.standardInput = inPipe
+                proc.standardOutput = outPipe
+                do {
+                    try proc.run()
+                    inPipe.fileHandleForWriting.write(Data(inputLines.utf8))
+                    try? inPipe.fileHandleForWriting.close()
+                    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    proc.waitUntilExit()
+                    return String(data: data, encoding: .utf8) ?? ""
+                } catch {
+                    return "启动失败：\(error.localizedDescription)"
+                }
+            }.value
+
+            let lines = output.split(separator: "\n")
+            if lines.count >= 2,
+               let data = String(lines[1]).data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let res = obj["result"] as? [String: Any],
+               let tools = res["tools"] as? [[String: Any]] {
+                mcpVerificationOutput = "握手成功！MCP Server 正常响应，已注册 \(tools.count) 个可执行工具。"
+            } else {
+                mcpVerificationOutput = "自检输出：\n\(output)"
+            }
+        }
     }
 
     // MARK: - MTP / Switch DBI Finder-style Client
@@ -895,7 +1354,6 @@ final class AppViewModel: ObservableObject {
             ? cleanURLs[0].lastPathComponent
             : "批量上传 \(cleanURLs.count) 项（\(cleanURLs.prefix(2).map(\.lastPathComponent).joined(separator: "、"))...）"
 
-        // Batch all dropped/selected items into one cached-directory upload command (avoids repeated MTP tree walks)
         let item = MtpTransferTaskItem(
             kind: .upload,
             title: title,
@@ -1067,4 +1525,10 @@ final class AppViewModel: ObservableObject {
     private func appendLog(_ level: LogEntry.Level, _ message: String) {
         logs.append(LogEntry(level: level, message: message))
     }
+}
+
+private func formatBytes(_ bytes: Int64) -> String {
+    let formatter = ByteCountFormatter()
+    formatter.countStyle = .file
+    return formatter.string(fromByteCount: bytes)
 }

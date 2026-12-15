@@ -15,7 +15,7 @@ struct ContentView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    Task { await viewModel.refreshVolumes() }
+                    Task { await viewModel.refreshVolumes(logIfEmpty: true) }
                 } label: {
                     Label("刷新磁盘", systemImage: "arrow.clockwise")
                 }
@@ -90,6 +90,51 @@ struct ContentView: View {
                 }
             )
         }
+        .sheet(item: $viewModel.selectedThemeForPreview) { theme in
+            ThemePreviewSheet(
+                theme: theme,
+                hasVolume: viewModel.selectedVolume != nil,
+                hasMTP: viewModel.mtpDevice != nil,
+                onInstallToSD: {
+                    viewModel.selectedThemeForPreview = nil
+                    viewModel.installThemeToSDCard(theme)
+                },
+                onInstallViaMTP: {
+                    viewModel.selectedThemeForPreview = nil
+                    viewModel.installThemeViaMTP(theme)
+                },
+                onClose: { viewModel.selectedThemeForPreview = nil }
+            )
+        }
+        .sheet(isPresented: $viewModel.showAddThemeSourceSheet) {
+            AddThemeSourceSheet(
+                onSave: { newSource in
+                    viewModel.addCustomThemeSource(newSource)
+                    viewModel.showAddThemeSourceSheet = false
+                },
+                onCancel: {
+                    viewModel.showAddThemeSourceSheet = false
+                }
+            )
+        }
+        .sheet(item: $viewModel.selectedCrashReportForDetail) { report in
+            CrashReportDetailSheet(
+                report: report,
+                onDisable: {
+                    if let pid = report.programID {
+                        viewModel.disableCrashModule(programID: pid)
+                    }
+                    viewModel.selectedCrashReportForDetail = nil
+                },
+                onRemove: {
+                    if let pid = report.programID {
+                        viewModel.removeCrashModule(programID: pid)
+                    }
+                    viewModel.selectedCrashReportForDetail = nil
+                },
+                onClose: { viewModel.selectedCrashReportForDetail = nil }
+            )
+        }
         .alert("操作失败", isPresented: Binding(
             get: { viewModel.errorMessage != nil },
             set: { if !$0 { viewModel.errorMessage = nil } }
@@ -111,6 +156,18 @@ struct ContentView: View {
             let count = viewModel.pendingDeleteEntries.count
             let preview = viewModel.pendingDeleteEntries.prefix(3).map(\.name).joined(separator: "、")
             Text(count == 1 ? "确定要从 Switch 删除「\(preview)」吗？此操作不可撤销。" : "确定要从 Switch 批量删除 \(count) 个项目（\(preview)...）吗？此操作不可撤销。")
+        }
+        .alert("确认回滚快照", isPresented: $viewModel.showRestoreSnapshotConfirm) {
+            Button("取消", role: .cancel) {
+                viewModel.pendingRestoreSnapshot = nil
+            }
+            Button("确认回滚", role: .destructive) {
+                viewModel.confirmRestoreSnapshot()
+            }
+        } message: {
+            if let snap = viewModel.pendingRestoreSnapshot {
+                Text("将把当前 SD 卡上的系统引导文件恢复为快照「\(snap.id)」的状态（emuMMC、Nintendo 与勾选保留项保持不动）。")
+            }
         }
     }
 }
@@ -167,7 +224,7 @@ private struct SidebarView: View {
                     Text("目标 SD 卡")
                     Spacer()
                     Button {
-                        Task { await viewModel.refreshVolumes() }
+                        Task { await viewModel.refreshVolumes(logIfEmpty: true) }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.caption)
@@ -251,8 +308,12 @@ private struct DetailContainerView: View {
             UpdateDetailView(viewModel: viewModel)
         case .mtp:
             MtpTransferDetailView(viewModel: viewModel)
+        case .themes:
+            ThemeCenterDetailView(viewModel: viewModel)
         case .cleaner:
-            CleanerDetailView(viewModel: viewModel)
+            CleanerAndDiagnosticsView(viewModel: viewModel)
+        case .mcp:
+            MCPServerDetailView(viewModel: viewModel)
         case .logs:
             LogsDetailView(viewModel: viewModel)
         }
@@ -326,7 +387,7 @@ private struct UpdateDetailView: View {
                         Label(success, systemImage: "checkmark.seal.fill")
                             .foregroundStyle(.green)
                             .font(.callout)
-                        Text("若开机后仍有文件夹识别异常，可先进入 Hekate → Tools → Arch bit • RCM • Touch → Fix Archive Bit。")
+                        Text("若开机后仍有文件夹识别异常，可先进入 Hekate → Tools → Arch bit • RCM • Touch → Fix Archive Bit；如报错可在「诊断、备份与清理」中查看崩溃分析或一键回滚。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -703,7 +764,7 @@ private struct UpdateDetailView: View {
     private var preserveSection: some View {
         Section {
             if viewModel.preserveItems.isEmpty {
-                Text("连接目标 SD 卡后，将自动列出根目录内容供勾选保留项。")
+                Text("连接目标 SD 卡并点击刷新后，将自动列出根目录内容供勾选保留项。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
@@ -755,13 +816,799 @@ private struct UpdateDetailView: View {
 
     @ViewBuilder
     private var macHygieneSection: some View {
-        Section("macOS 防踩坑处理") {
+        Section("安全备份与 macOS 防踩坑处理") {
+            Toggle("更新前自动备份旧系统文件快照（不含 emuMMC/Nintendo，支持一键回滚）", isOn: $viewModel.createSnapshotBeforeUpdate)
             Toggle("写入后自动清理全卡 ._* / .DS_Store 隐藏垃圾文件", isOn: $viewModel.cleanJunkAfterDeploy)
             Toggle("清除新写入 CFW 目录的 macOS 扩展属性（xattr）", isOn: $viewModel.stripExtendedAttributes)
                 .disabled(!viewModel.cleanJunkAfterDeploy)
             Toggle("更新完成后自动安全推出 SD 卡", isOn: $viewModel.autoEjectAfterDeploy)
                 .disabled(viewModel.selectedVolume?.isCustomFolder ?? true)
         }
+    }
+}
+
+private struct ThemeCenterDetailView: View {
+    @ObservedObject var viewModel: AppViewModel
+
+    private let gridColumns = [
+        GridItem(.adaptive(minimum: 230, maximum: 290), spacing: 14)
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            themeTopToolbar
+            Divider()
+
+            if let banner = viewModel.themeStatusBanner {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .foregroundStyle(.green)
+                    Text(banner)
+                        .font(.callout)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.green.opacity(0.08))
+                Divider()
+            }
+
+            if viewModel.isLoadingThemes && viewModel.themeItems.isEmpty {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("正在拉取主题缩略图与列表...")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if viewModel.themeItems.isEmpty {
+                ContentUnavailableView {
+                    Label("暂无加载主题", systemImage: "paintpalette")
+                } description: {
+                    Text("点击右上角「加载 / 刷新」从 Themezer 或 CHROMA 精选库获取 Switch 主题缩略图。")
+                } actions: {
+                    Button("加载主题库") {
+                        Task { await viewModel.fetchThemes(resetPage: true) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: gridColumns, spacing: 14) {
+                        ForEach(viewModel.themeItems) { item in
+                            ThemeCardView(
+                                theme: item,
+                                isInstalling: viewModel.isInstallingTheme,
+                                hasVolume: viewModel.selectedVolume != nil,
+                                onPreview: { viewModel.selectedThemeForPreview = item },
+                                onInstallSD: { viewModel.installThemeToSDCard(item) }
+                            )
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+        }
+        .navigationTitle("Switch 主题中心")
+        .onAppear {
+            if viewModel.themeItems.isEmpty && !viewModel.isLoadingThemes {
+                Task { await viewModel.fetchThemes(resetPage: true) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var themeTopToolbar: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                Picker("主题来源", selection: Binding(
+                    get: { viewModel.selectedThemeSourceID ?? viewModel.themeSources.first?.id ?? "" },
+                    set: { viewModel.selectThemeSource(id: $0) }
+                )) {
+                    ForEach(viewModel.themeSources) { src in
+                        Text(src.name).tag(src.id)
+                    }
+                }
+                .frame(maxWidth: 260)
+
+                if viewModel.selectedThemeSource?.kind == .themezerSingleThemes {
+                    Picker("页面类型", selection: $viewModel.themeTargetFilter) {
+                        ForEach(SwitchThemeTargetFilter.allCases) { f in
+                            Text(f.title).tag(f)
+                        }
+                    }
+                    .frame(maxWidth: 160)
+                    .onChange(of: viewModel.themeTargetFilter) { _, _ in
+                        Task { await viewModel.fetchThemes(resetPage: true) }
+                    }
+                }
+
+                TextField("搜索主题关键字（如 Zelda, Mario, Dark）...", text: $viewModel.themeSearchQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        Task { await viewModel.fetchThemes(resetPage: true) }
+                    }
+
+                Button("搜索 / 刷新") {
+                    Task { await viewModel.fetchThemes(resetPage: true) }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    viewModel.installNXThemesInstallerToSD()
+                } label: {
+                    Label("部署 NXThemesInstaller.nro 到 SD 卡 /switch/", systemImage: "arrow.down.app.fill")
+                }
+                .disabled(viewModel.selectedVolume == nil || viewModel.isInstallingTheme)
+
+                if viewModel.hasLocalNXThemesInstallerInDownloads {
+                    BadgePill(text: "~/Downloads 已就绪 NXThemesInstaller.nro", color: .green)
+                }
+
+                Spacer()
+
+                if viewModel.selectedThemeSource?.kind != .themezerHexList &&
+                    viewModel.selectedThemeSource?.kind != .directThemeArchive {
+                    HStack(spacing: 6) {
+                        Button("上一页") {
+                            if viewModel.themePage > 1 {
+                                viewModel.themePage -= 1
+                                Task { await viewModel.fetchThemes() }
+                            }
+                        }
+                        .disabled(viewModel.themePage <= 1 || viewModel.isLoadingThemes)
+
+                        Text("第 \(viewModel.themePage) 页")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        Button("下一页") {
+                            viewModel.themePage += 1
+                            Task { await viewModel.fetchThemes() }
+                        }
+                        .disabled(viewModel.isLoadingThemes)
+                    }
+                }
+
+                Button {
+                    viewModel.openThemeSourcesConfigInFinder()
+                } label: {
+                    Label("配置文件", systemImage: "doc.text")
+                }
+
+                Button {
+                    viewModel.showAddThemeSourceSheet = true
+                } label: {
+                    Label("新增主题源", systemImage: "plus")
+                }
+            }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+}
+
+private struct ThemeCardView: View {
+    let theme: SwitchThemeItem
+    let isInstalling: Bool
+    let hasVolume: Bool
+    let onPreview: () -> Void
+    let onInstallSD: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack(alignment: .topTrailing) {
+                AsyncImage(url: theme.thumbnailURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image
+                            .resizable()
+                            .aspectRatio(16.0 / 9.0, contentMode: .fill)
+                    case .failure:
+                        ZStack {
+                            Color.secondary.opacity(0.12)
+                            Image(systemName: "photo")
+                                .font(.title2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .aspectRatio(16.0 / 9.0, contentMode: .fill)
+                    case .empty:
+                        ZStack {
+                            Color.secondary.opacity(0.08)
+                            ProgressView().controlSize(.small)
+                        }
+                        .aspectRatio(16.0 / 9.0, contentMode: .fill)
+                    @unknown default:
+                        Color.secondary.opacity(0.1)
+                            .aspectRatio(16.0 / 9.0, contentMode: .fill)
+                    }
+                }
+                .frame(height: 132)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+                .onTapGesture(perform: onPreview)
+
+                BadgePill(
+                    text: theme.isPack ? "整套 (\(max(1, theme.subThemes.count))页)" : (theme.target ?? "单页"),
+                    color: theme.isPack ? .blue : .purple
+                )
+                .padding(6)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(theme.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                HStack {
+                    Text("作者：\(theme.author)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    if theme.downloadCount > 0 {
+                        Label("\(theme.downloadCount)", systemImage: "arrow.down.circle")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button("预览详情", action: onPreview)
+                    .controlSize(.small)
+                Spacer()
+                Button("安装到 SD 卡", action: onInstallSD)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!hasVolume || isInstalling)
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.secondary.opacity(0.18), lineWidth: 1)
+        )
+    }
+}
+
+private struct ThemePreviewSheet: View {
+    let theme: SwitchThemeItem
+    let hasVolume: Bool
+    let hasMTP: Bool
+    let onInstallToSD: () -> Void
+    let onInstallViaMTP: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(theme.name)
+                        .font(.title3.bold())
+                    Text("作者：\(theme.author) · 下载次数：\(theme.downloadCount)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let pageURL = theme.pageURL {
+                    Link("在网页查看", destination: pageURL)
+                }
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let previewURL = theme.previewURL ?? theme.thumbnailURL {
+                        AsyncImage(url: previewURL) { phase in
+                            switch phase {
+                            case .success(let image):
+                                image
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            default:
+                                ProgressView()
+                                    .frame(maxWidth: .infinity, minHeight: 200)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: 260)
+                    }
+
+                    if !theme.description.isEmpty {
+                        Text(theme.description)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if !theme.subThemes.isEmpty {
+                        Text("包含页面（共 \(theme.subThemes.count) 项）")
+                            .font(.headline)
+
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 10)], spacing: 10) {
+                            ForEach(theme.subThemes) { sub in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    AsyncImage(url: sub.thumbnailURL) { phase in
+                                        if case .success(let img) = phase {
+                                            img.resizable().aspectRatio(16.0 / 9.0, contentMode: .fill)
+                                        } else {
+                                            Color.secondary.opacity(0.1).aspectRatio(16.0 / 9.0, contentMode: .fill)
+                                        }
+                                    }
+                                    .frame(height: 85)
+                                    .clipped()
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                                    Text(sub.target.isEmpty ? sub.name : "\(sub.target) · \(sub.name)")
+                                        .font(.caption2)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 420)
+
+            HStack {
+                Button("关闭", role: .cancel, action: onClose)
+                Spacer()
+                Button("通过 MTP 传到 Switch /themes/", action: onInstallViaMTP)
+                    .disabled(!hasMTP)
+                Button("安装到 SD 卡 /themes/", action: onInstallToSD)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!hasVolume)
+            }
+        }
+        .padding(20)
+        .frame(width: 640)
+    }
+}
+
+private final class AddThemeSourceDraft: ObservableObject {
+    @Published var name = ""
+    @Published var description = ""
+    @Published var mode: ThemeSourceKind = .themezerHexList
+    @Published var hexIDsInput = ""
+    @Published var directURL = ""
+    @Published var thumbnailURL = ""
+    @Published var homepageURL = ""
+
+    var isValid: Bool {
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if mode == .themezerHexList {
+            return !parsedHexIDs.isEmpty
+        } else {
+            return URL(string: directURL.trimmingCharacters(in: .whitespacesAndNewlines)) != nil
+        }
+    }
+
+    var parsedHexIDs: [String] {
+        hexIDsInput
+            .split(whereSeparator: { $0 == "," || $0 == " " || $0 == "\n" })
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    func build() -> ThemeSourceDefinition {
+        let id = "custom-theme-\(Int(Date().timeIntervalSince1970))"
+        return ThemeSourceDefinition(
+            id: id,
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            description: description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "自定义 Switch 主题来源"
+                : description.trimmingCharacters(in: .whitespacesAndNewlines),
+            kind: mode,
+            hexIds: mode == .themezerHexList ? parsedHexIDs : nil,
+            directURL: mode == .directThemeArchive ? directURL.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            thumbnailURL: thumbnailURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : thumbnailURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            homepageURL: homepageURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : homepageURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            isBuiltIn: false
+        )
+    }
+}
+
+private struct AddThemeSourceSheet: View {
+    @ObservedObject private var draft = AddThemeSourceDraft()
+    let onSave: (ThemeSourceDefinition) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("新增 Switch 主题源")
+                .font(.title3.bold())
+
+            Form {
+                TextField("来源名称", text: $draft.name, prompt: Text("例如：我收藏的主题合集"))
+                TextField("说明（可选）", text: $draft.description)
+
+                Picker("来源类型", selection: $draft.mode) {
+                    Text("Themezer Pack ID 合集").tag(ThemeSourceKind.themezerHexList)
+                    Text("直链压缩包 (.zip / .nxtheme)").tag(ThemeSourceKind.directThemeArchive)
+                }
+                .pickerStyle(.segmented)
+
+                if draft.mode == .themezerHexList {
+                    TextField("Themezer Pack Hex ID 列表（逗号分隔）", text: $draft.hexIDsInput, prompt: Text("例如：186AA, 682, 683"))
+                } else {
+                    TextField("主题包下载地址", text: $draft.directURL, prompt: Text("https://.../my-theme.zip"))
+                    TextField("缩略图预览 URL（可选）", text: $draft.thumbnailURL, prompt: Text("https://.../preview.jpg"))
+                }
+                TextField("主页 URL（可选）", text: $draft.homepageURL)
+            }
+            .formStyle(.grouped)
+            .frame(height: 300)
+
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel, action: onCancel)
+                Button("保存") { onSave(draft.build()) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!draft.isValid)
+            }
+        }
+        .padding(20)
+        .frame(width: 500)
+    }
+}
+
+private struct CleanerAndDiagnosticsView: View {
+    @ObservedObject var viewModel: AppViewModel
+
+    var body: some View {
+        Form {
+            crashDiagnosticsSection
+            snapshotsSection
+            macJunkCleanerSection
+            archiveBitGuideSection
+        }
+        .formStyle(.grouped)
+        .navigationTitle("诊断、备份与清理")
+        .onAppear {
+            viewModel.reloadSnapshots()
+            if viewModel.selectedVolume != nil && viewModel.crashReports.isEmpty {
+                Task { await viewModel.scanCrashReports() }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var crashDiagnosticsSection: some View {
+        Section {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("自动解析 /atmosphere/crash_reports 与 fatal_reports")
+                        .font(.callout.weight(.medium))
+                    if viewModel.erptReportCount > 0 {
+                        Text("另检测到 \(viewModel.erptReportCount) 份 erpt 二进制日志")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if viewModel.isScanningCrashes {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button("扫描崩溃日志") {
+                        Task { await viewModel.scanCrashReports() }
+                    }
+                    .disabled(viewModel.selectedVolume == nil)
+                }
+                if !viewModel.crashReports.isEmpty {
+                    Button("清空日志", role: .destructive) {
+                        viewModel.clearAllCrashReports()
+                    }
+                }
+            }
+
+            if viewModel.selectedVolume == nil {
+                Text("请先在左侧选择或刷新连接 Switch SD 卡。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if viewModel.crashReports.isEmpty {
+                Label("未检测到崩溃日志（crash_reports / fatal_reports 为空）。", systemImage: "checkmark.shield.fill")
+                    .font(.callout)
+                    .foregroundStyle(.green)
+            } else {
+                ForEach(viewModel.crashReports) { report in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            BadgePill(
+                                text: report.severity.rawValue,
+                                color: report.severity == .high ? .red : (report.severity == .medium ? .orange : .blue)
+                            )
+                            Text(report.moduleName)
+                                .font(.headline)
+                            Spacer()
+                            Text(report.fileName)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if let pid = report.programID {
+                            Text("Program ID: \(pid) · \(report.errorDesc ?? "未知错误")")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Text(report.diagnosis)
+                            .font(.callout)
+                        Text("建议：\(report.suggestion)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 8) {
+                            Button("查看原始日志") {
+                                viewModel.selectedCrashReportForDetail = report
+                            }
+                            .controlSize(.small)
+
+                            if let pid = report.programID, report.moduleFolderExists && !report.isSystemTitle {
+                                Button("禁用该模块") {
+                                    viewModel.disableCrashModule(programID: pid)
+                                }
+                                .controlSize(.small)
+
+                                Button("移除该模块", role: .destructive) {
+                                    viewModel.removeCrashModule(programID: pid)
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        } header: {
+            Text("开机报错 Crash Report 智能诊断与急救")
+        }
+    }
+
+    @ViewBuilder
+    private var snapshotsSection: some View {
+        Section {
+            HStack {
+                Text("保存旧版 atmosphere / bootloader / switch 快照，出错时可一键退回（不动游戏与存档）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("立即创建快照") {
+                    viewModel.createManualSnapshot()
+                }
+                .disabled(viewModel.selectedVolume == nil || viewModel.isBusy)
+            }
+
+            if viewModel.snapshots.isEmpty {
+                Text("暂无快照记录；开启「更新前自动备份快照」后，每次更新都会自动留存。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(viewModel.snapshots) { snap in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(snap.volumeName) · \(snap.note)")
+                                .font(.callout.weight(.medium))
+                            Text("\(formatDate(snap.createdAt)) · \(formatBytes(snap.totalBytes)) · \(snap.backedUpItems.joined(separator: ", "))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button("一键回滚") {
+                            viewModel.requestRestoreSnapshot(snap)
+                        }
+                        .disabled(viewModel.selectedVolume == nil || viewModel.isBusy)
+                        .controlSize(.small)
+
+                        Button(role: .destructive) {
+                            viewModel.deleteSnapshot(snap)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.red)
+                    }
+                }
+            }
+        } header: {
+            Text("系统快照备份与一键回滚")
+        }
+    }
+
+    @ViewBuilder
+    private var macJunkCleanerSection: some View {
+        Section("一键清理 Mac 隐藏垃圾（不动游戏和系统）") {
+            if let vol = viewModel.selectedVolume {
+                LabeledContent("当前目标", value: "\(vol.name) (\(vol.url.path))")
+            } else {
+                Text("请先选择或刷新连接 Switch SD 卡。")
+                    .foregroundStyle(.secondary)
+                ConnectionGuideBox()
+            }
+
+            Toggle("同时清除 CFW 目录扩展属性（xattr -cr）", isOn: $viewModel.stripExtendedAttributes)
+
+            HStack {
+                Button {
+                    viewModel.runStandaloneCleanup()
+                } label: {
+                    Label("立即清理 ._* 与 .DS_Store", systemImage: "sparkles")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(viewModel.selectedVolume == nil || viewModel.isBusy)
+
+                if let vol = viewModel.selectedVolume, !vol.isCustomFolder {
+                    Button {
+                        viewModel.ejectSelectedVolume()
+                    } label: {
+                        Label("安全推出 SD 卡", systemImage: "eject")
+                    }
+                    .disabled(viewModel.isBusy)
+                }
+            }
+
+            if let success = viewModel.lastSuccessMessage {
+                Label(success, systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                    .font(.callout)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var archiveBitGuideSection: some View {
+        Section("为什么更新后偶尔还需要 Hekate 修复 Archive Bit？") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("macOS 往 FAT32 / exFAT 分区写文件时，系统底层有时会改变文件夹的 Archive Bit（归档位）标志。而 Switch 的 Horizon OS 与大气层依靠这个标志区分普通目录和拆分数据文件夹。")
+                    .font(.callout)
+                Text("1. 将 SD 卡插回 Switch 并引导进入 Hekate\n2. 点击上方 Tools\n3. 点击右下角 Arch bit • RCM • Touch\n4. 点击 Fix Archive Bit 并等待修复完成")
+                    .font(.callout.monospaced())
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.secondary.opacity(0.08))
+                    )
+            }
+            .padding(.vertical, 4)
+        }
+    }
+}
+
+private struct CrashReportDetailSheet: View {
+    let report: CrashReportItem
+    let onDisable: () -> Void
+    let onRemove: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(report.moduleName)
+                .font(.title3.bold())
+            Text("\(report.fileName) · Program ID: \(report.programID ?? "未知")")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+
+            Text(report.diagnosis)
+                .font(.callout)
+            Text("建议：\(report.suggestion)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            ScrollView {
+                Text(report.rawExcerpt)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+            }
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+            .frame(height: 240)
+
+            HStack {
+                Button("关闭", role: .cancel, action: onClose)
+                Spacer()
+                if report.moduleFolderExists && !report.isSystemTitle {
+                    Button("禁用该模块", action: onDisable)
+                    Button("移除该模块", role: .destructive, action: onRemove)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+    }
+}
+
+private struct MCPServerDetailView: View {
+    @ObservedObject var viewModel: AppViewModel
+
+    private let mcpToolsSummary: [(name: String, desc: String)] = [
+        ("list_sd_volumes", "扫描已挂载的 Switch SD 卡 / FAT 卷"),
+        ("inspect_sd_card", "检查 SD 卡根目录结构与保留策略"),
+        ("clean_sd_mac_junk", "清理 ._*、.DS_Store 与扩展属性"),
+        ("eject_sd_volume", "刷新缓存并安全推出 SD 卡"),
+        ("diagnose_crash_reports", "扫描解析 Crash / Fatal 报告与冲突模块"),
+        ("disable_crash_module", "禁用或移除导致崩溃的 contents 模块"),
+        ("list_snapshots / create_snapshot / restore_snapshot", "列出、创建与一键回滚系统快照"),
+        ("list_pack_sources", "列出内置及自定义大气层整合包源"),
+        ("search_switch_themes", "搜索 Themezer / CHROMA 主题与缩略图"),
+        ("install_switch_theme", "下载主题并无污染安装到 SD 卡 /themes/"),
+        ("install_nxthemes_installer", "部署 NXThemesInstaller.nro 到 /switch/"),
+        ("update_atmosphere_from_local", "从本地整合包无污染更新大气层"),
+        ("mtp_connect_and_list / mtp_upload_files", "通过 USB 连接 Switch DBI MTP 列目录与上传")
+    ]
+
+    var body: some View {
+        Form {
+            Section("MCP Server 运行状态（stdio JSON-RPC 2.0）") {
+                LabeledContent("可执行文件路径") {
+                    Text(viewModel.mcpExecutablePath)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                }
+
+                LabeledContent("就绪状态") {
+                    if viewModel.mcpServerExists {
+                        BadgePill(text: "已内置就绪", color: .green)
+                    } else {
+                        BadgePill(text: "未打包（请运行 build_app.sh）", color: .orange)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Button("复制 MCP 配置 JSON") {
+                        viewModel.copyMCPConfigToPasteboard()
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    if viewModel.isVerifyingMCP {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Button("运行握手与工具自检") {
+                            viewModel.verifyMCPServer()
+                        }
+                        .disabled(!viewModel.mcpServerExists)
+                    }
+                }
+
+                if let output = viewModel.mcpVerificationOutput {
+                    Label(output, systemImage: "info.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.blue)
+                }
+            }
+
+            Section("客户端接入配置示例（Claude Desktop / Antigravity / Cursor / Cherry Studio）") {
+                Text(viewModel.mcpConfigSnippetJSON)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+            }
+
+            Section("已暴露给大模型的能力清单（共 16 个 MCP 工具）") {
+                ForEach(mcpToolsSummary, id: \.name) { item in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.name)
+                            .font(.callout.monospaced().weight(.medium))
+                        Text(item.desc)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("MCP 服务")
     }
 }
 
@@ -1517,72 +2364,6 @@ private struct SourceGuideSheet: View {
     }
 }
 
-private struct CleanerDetailView: View {
-    @ObservedObject var viewModel: AppViewModel
-
-    var body: some View {
-        Form {
-            Section("一键清理 Mac 隐藏垃圾（不动游戏和系统）") {
-                if let vol = viewModel.selectedVolume {
-                    LabeledContent("当前目标", value: "\(vol.name) (\(vol.url.path))")
-                } else {
-                    Text("请先连接或选择 Switch SD 卡。")
-                        .foregroundStyle(.secondary)
-                    ConnectionGuideBox()
-                }
-
-                Toggle("同时清除 CFW 目录扩展属性（xattr -cr）", isOn: $viewModel.stripExtendedAttributes)
-
-                HStack {
-                    Button {
-                        viewModel.runStandaloneCleanup()
-                    } label: {
-                        Label("立即清理 ._* 与 .DS_Store", systemImage: "sparkles")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(viewModel.selectedVolume == nil || viewModel.isBusy)
-
-                    if let vol = viewModel.selectedVolume, !vol.isCustomFolder {
-                        Button {
-                            viewModel.ejectSelectedVolume()
-                        } label: {
-                            Label("安全推出 SD 卡", systemImage: "eject")
-                        }
-                        .disabled(viewModel.isBusy)
-                    }
-                }
-
-                if let success = viewModel.lastSuccessMessage {
-                    Label(success, systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                        .font(.callout)
-                }
-            }
-
-            Section("为什么更新后偶尔还需要 Hekate 修复 Archive Bit？") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("macOS 往 FAT32 / exFAT 分区写文件时，系统底层有时会改变文件夹的 Archive Bit（归档位）标志。而 Switch 的 Horizon OS 与大气层依靠这个标志区分普通目录和拆分数据文件夹。")
-                        .font(.callout)
-                    Text("如果清理完隐藏文件后开机仍提示损坏或黑屏，请按以下步骤处理：")
-                        .font(.callout)
-                        .fontWeight(.medium)
-                    Text("1. 将 SD 卡插回 Switch 并引导进入 Hekate\n2. 点击上方 Tools\n3. 点击右下角 Arch bit • RCM • Touch\n4. 点击 Fix Archive Bit 并等待修复完成")
-                        .font(.callout.monospaced())
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color.secondary.opacity(0.08))
-                        )
-                }
-                .padding(.vertical, 4)
-            }
-        }
-        .formStyle(.grouped)
-        .navigationTitle("清理与修复")
-    }
-}
-
 private struct LogsDetailView: View {
     @ObservedObject var viewModel: AppViewModel
     private static let timeFormatter: DateFormatter = {
@@ -1766,4 +2547,10 @@ private func formatBytes(_ bytes: Int64) -> String {
     let formatter = ByteCountFormatter()
     formatter.countStyle = .file
     return formatter.string(fromByteCount: bytes)
+}
+
+private func formatDate(_ date: Date) -> String {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd HH:mm"
+    return f.string(from: date)
 }

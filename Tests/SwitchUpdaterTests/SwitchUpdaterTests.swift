@@ -247,4 +247,98 @@ struct SwitchUpdaterTests {
         #expect(dbiInstall.isDBIVirtualInstallStorage == true)
         #expect(sdCard.isDBIVirtualInstallStorage == false)
     }
+
+    @Test("SnapshotService backs up CFW files excluding emuMMC/Nintendo and restores cleanly")
+    func snapshotCreateAndRestore() async throws {
+        let tempWorkspace = try makeTempWorkspace()
+        defer { try? FileManager.default.removeItem(at: tempWorkspace) }
+
+        let fm = FileManager.default
+        let sdURL = tempWorkspace.appendingPathComponent("SD", isDirectory: true)
+        let snapsURL = tempWorkspace.appendingPathComponent("Snapshots", isDirectory: true)
+        try fm.createDirectory(at: sdURL.appendingPathComponent("emuMMC"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: sdURL.appendingPathComponent("Nintendo"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: sdURL.appendingPathComponent("atmosphere"), withIntermediateDirectories: true)
+        try Data("emu".utf8).write(to: sdURL.appendingPathComponent("emuMMC/raw.bin"))
+        try Data("game".utf8).write(to: sdURL.appendingPathComponent("Nintendo/title.nca"))
+        try Data("v1".utf8).write(to: sdURL.appendingPathComponent("atmosphere/package3"))
+        try Data("old-pay".utf8).write(to: sdURL.appendingPathComponent("payload.bin"))
+
+        let service = SnapshotService(snapshotsRootURL: snapsURL)
+        let snap = try await service.createSnapshot(
+            from: sdURL,
+            volumeName: "SWITCH_SD",
+            itemsToBackup: ["atmosphere", "payload.bin", "emuMMC", "Nintendo"],
+            note: "test backup"
+        )
+
+        #expect(snap.backedUpItems == ["atmosphere", "payload.bin"])
+        #expect(try service.listSnapshots().count == 1)
+
+        // Mutate SD card CFW files
+        try Data("v2-broken".utf8).write(to: sdURL.appendingPathComponent("atmosphere/package3"))
+        try fm.removeItem(at: sdURL.appendingPathComponent("payload.bin"))
+
+        // Restore snapshot
+        _ = try await service.restoreSnapshot(
+            snap,
+            to: sdURL,
+            preserveTopLevelNames: ["emuMMC", "Nintendo"]
+        )
+
+        #expect(try String(contentsOf: sdURL.appendingPathComponent("atmosphere/package3")) == "v1")
+        #expect(try String(contentsOf: sdURL.appendingPathComponent("payload.bin")) == "old-pay")
+        #expect(try String(contentsOf: sdURL.appendingPathComponent("emuMMC/raw.bin")) == "emu")
+        #expect(try String(contentsOf: sdURL.appendingPathComponent("Nintendo/title.nca")) == "game")
+    }
+
+    @Test("CrashReportService parses crash logs and disables conflicting module")
+    func crashReportParsingAndDisable() throws {
+        let tempWorkspace = try makeTempWorkspace()
+        defer { try? FileManager.default.removeItem(at: tempWorkspace) }
+
+        let fm = FileManager.default
+        let sdURL = tempWorkspace.appendingPathComponent("SD", isDirectory: true)
+        try fm.createDirectory(at: sdURL.appendingPathComponent("atmosphere/crash_reports"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: sdURL.appendingPathComponent("atmosphere/contents/420000000007e51a/flags"), withIntermediateDirectories: true)
+        try Data().write(to: sdURL.appendingPathComponent("atmosphere/contents/420000000007e51a/flags/boot2.flag"))
+
+        let logText = """
+        Atmosphère Crash Report (v1.8):
+        Result:                0xFFE (std::abort)
+        Atmosphère:            1.8.0-master
+        Program ID:            420000000007e51a
+        Error Desc:            std::abort() called (0xffe)
+        """
+        try logText.write(
+            to: sdURL.appendingPathComponent("atmosphere/crash_reports/01700000000_420000000007e51a.log"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let service = CrashReportService()
+        let result = try service.scanCrashReports(at: sdURL)
+        #expect(result.reports.count == 1)
+        let report = try #require(result.reports.first)
+        #expect(report.programID == "420000000007e51a")
+        #expect(report.moduleFolderExists == true)
+        #expect(report.moduleBootFlagActive == true)
+        #expect(report.severity == .high)
+
+        try service.disableModule(programID: "420000000007e51a", at: sdURL)
+        #expect(!fm.fileExists(atPath: sdURL.appendingPathComponent("atmosphere/contents/420000000007e51a/flags/boot2.flag").path))
+        #expect(fm.fileExists(atPath: sdURL.appendingPathComponent("atmosphere/contents/420000000007e51a/flags/boot2.flag.disabled").path))
+    }
+
+    @Test("ThemeSourceStore initializes built-in Themezer and CHROMA sources")
+    func themeSourceStoreDefaults() throws {
+        let tempWorkspace = try makeTempWorkspace()
+        defer { try? FileManager.default.removeItem(at: tempWorkspace) }
+
+        let store = ThemeSourceStore(configDirectoryURL: tempWorkspace)
+        let sources = try store.loadSources()
+        #expect(sources.count == 4)
+        #expect(sources.contains(where: { $0.kind == .themezerPopularPacks }))
+        #expect(sources.contains(where: { $0.id == "chroma-github-collection" }))
+    }
 }

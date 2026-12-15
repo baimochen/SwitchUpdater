@@ -14,6 +14,10 @@ let package = Package(
         .executable(
             name: "SwitchUpdater",
             targets: ["SwitchUpdaterApp"]
+        ),
+        .executable(
+            name: "switch-helper-mcp",
+            targets: ["SwitchHelperMCP"]
         )
     ],
     targets: [
@@ -25,6 +29,11 @@ let package = Package(
             name: "SwitchUpdaterApp",
             dependencies: ["SwitchUpdaterCore"],
             path: "Sources/SwitchUpdaterApp"
+        ),
+        .executableTarget(
+            name: "SwitchHelperMCP",
+            dependencies: ["SwitchUpdaterCore"],
+            path: "Sources/SwitchHelperMCP"
         ),
         .testTarget(
             name: "SwitchUpdaterTests",

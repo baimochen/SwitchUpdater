@@ -12,7 +12,9 @@ cd "$PROJECT_DIR"
 echo "Building release binary..."
 swift build -c release
 
-BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
+BIN_DIR="$(swift build -c release --show-bin-path)"
+BIN_PATH="${BIN_DIR}/${APP_NAME}"
+MCP_BIN_PATH="${BIN_DIR}/switch-helper-mcp"
 if [[ ! -f "$BIN_PATH" ]]; then
   echo "Binary not found at $BIN_PATH"
   exit 1
@@ -24,6 +26,11 @@ mkdir -p "$BUNDLE_DIR/Contents/Resources"
 
 cp "$BIN_PATH" "$BUNDLE_DIR/Contents/MacOS/${APP_NAME}"
 chmod +x "$BUNDLE_DIR/Contents/MacOS/${APP_NAME}"
+
+if [[ -f "$MCP_BIN_PATH" ]]; then
+  cp "$MCP_BIN_PATH" "$BUNDLE_DIR/Contents/MacOS/switch-helper-mcp"
+  chmod +x "$BUNDLE_DIR/Contents/MacOS/switch-helper-mcp"
+fi
 
 # Build Go MTP helper binary (statically linked against libusb-1.0.a)
 MTP_HELPER_DIR="$PROJECT_DIR/MtpHelper"

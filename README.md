@@ -23,6 +23,7 @@
 
 ### 1. 一键无污染更新大气层
 * **手动精准检测 SD 卡**：通过「刷新磁盘（`⌘R`）」按需识别 Switch TF 卡（展示容量条、文件系统与 `emuMMC` / `Nintendo` / `大气层` 标签），避免后台轮询干扰；内置 3 种 Switch 储存卡连接方法指引。
+* **更新前自动快照与一键回滚**：更新大气层前自动备份旧版 `atmosphere`、`bootloader`、`switch` 等系统文件（排除 `emuMMC` 与 `Nintendo`），新包报错或异常时可随时一键回滚。
 * **安全保留策略 + 变更预览**：
   * `emuMMC` 与 `Nintendo` 目录**强制锁定保留**，绝不删改或被更新包覆盖。
   * 自动识别并默认建议保留 `JKSV`（手动存档备份）、`warmboot_mariko`（Mariko 休眠唤醒缓存）等，同时支持自由勾选卡根目录任意目录。
@@ -51,9 +52,17 @@
   * 浏览目录使用非递归单层请求，禁用预读探测；传输超时提升至 `60s`，支持 `>4GB` 大文件流式安装。
   * 支持队列管理、实时速率（`MB/s`）显示，以及**安全取消传输（即时中止并重置 USB/DBI 会话）**。
 
-### 3. 独立清理与修复工具箱
-* 不更新系统时，也可随时对 Switch SD 卡执行“仅清理 `._*` / `.DS_Store` 与扩展属性”并安全推出。
-* 附带 Hekate `Fix Archive Bit` 操作步骤指引。
+### 3. Switch 主题中心（带缩略图与 NXThemesInstaller 一键部署）
+* **内置多主题库源**：接入 **Themezer 热门主题包**、**Themezer 最新发布**、**Themezer 单页主题库**（支持按主界面/锁屏/设置等页面过滤）以及 **CHROMA 极简主题系列（GitHub 精选 8 套）**，支持网格缩略图预览与分页搜索，也可通过 `theme_sources.json` 自定义添加主题源。
+* **无污染一键安装**：下载 `.zip` / `.nxtheme` 后自动清除 Mac 隐藏垃圾并写入 SD 卡 `/themes/` 或通过 MTP 传到 Switch。
+* **NXThemesInstaller 部署**：支持一键将官方最新版 `NXThemesInstaller.nro` 安装到 SD 卡 `/switch/` 目录。
+
+### 4. 诊断、备份与清理工具箱
+* **开机报错 Crash Report 智能诊断**：自动读取 `/atmosphere/crash_reports/` 与 `/atmosphere/fatal_reports/`，识别常见崩溃 `Program ID`（如旧主题 `0100000000001000`、旧版 `MissionControl`、`nx-ovlloader` 等）与 `toolbox.json` 插件名，支持一键禁用或移除冲突模块。
+* **系统快照回滚** & **一键清理 Mac 隐藏垃圾** & Hekate `Fix Archive Bit` 操作步骤指引。
+
+### 5. 内置 MCP Server（让大模型直接操作 Switch 助手）
+应用内打包了标准 **MCP (Model Context Protocol) JSON-RPC 2.0 stdio** 服务端 `switch-helper-mcp`（位于 `/Applications/Switch 助手.app/Contents/MacOS/switch-helper-mcp`），暴露 16 个工具供 Claude Desktop、Cursor、Antigravity 等 AI 客户端直接调用（扫描 SD 卡、清理垃圾、崩溃诊断、快照备份/回滚、搜索安装主题、本地更新大气层、USB DBI/MTP 传输等），可在 App 内「MCP 服务」页面一键复制接入配置并自检握手。
 
 ---
 
