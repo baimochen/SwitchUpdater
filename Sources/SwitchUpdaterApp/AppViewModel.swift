@@ -121,9 +121,6 @@ final class AppViewModel: ObservableObject {
     private let sourceStore = PackSourceStore()
     private let mtpService = MtpService()
     private let stageCleanup = TempStageCleanup()
-    private var volumeWatcherTask: Task<Void, Never>?
-    private var mountObservers: [NSObjectProtocol] = []
-    private var lastObservedVolumeSignature: [String] = []
     private var mtpQueueTask: Task<Void, Never>?
 
     var selectedVolume: SDVolumeInfo? {
@@ -216,8 +213,7 @@ final class AppViewModel: ObservableObject {
 
     init() {
         loadPackSources()
-        appendLog(.info, "Switch 助手已启动，正在持续监听 Switch SD 卡与 USB 状态。")
-        setupContinuousVolumeDetection()
+        appendLog(.info, "Switch 助手已启动，点击「刷新磁盘」即可检测连接的 Switch SD 卡。")
         Task {
             await refreshVolumes(logIfEmpty: true)
             await scanUSBConflicts()
@@ -225,48 +221,10 @@ final class AppViewModel: ObservableObject {
     }
 
     deinit {
-        volumeWatcherTask?.cancel()
         mtpQueueTask?.cancel()
-        let nc = NSWorkspace.shared.notificationCenter
-        for obs in mountObservers {
-            nc.removeObserver(obs)
-        }
         let service = mtpService
         Task.detached {
             await service.shutdown()
-        }
-    }
-
-    private func setupContinuousVolumeDetection() {
-        let nc = NSWorkspace.shared.notificationCenter
-        let mountObs = nc.addObserver(
-            forName: NSWorkspace.didMountNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                await self?.refreshVolumes(onlyIfChanged: true)
-            }
-        }
-        let unmountObs = nc.addObserver(
-            forName: NSWorkspace.didUnmountNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                await self?.refreshVolumes(onlyIfChanged: true)
-            }
-        }
-        mountObservers = [mountObs, unmountObs]
-
-        volumeWatcherTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard !Task.isCancelled, let self else { break }
-                if !self.isBusy {
-                    await self.refreshVolumes(onlyIfChanged: true)
-                }
-            }
         }
     }
 
@@ -391,13 +349,8 @@ final class AppViewModel: ObservableObject {
         appendLog(.info, "已从 sources.json 重新加载 \(packSources.count) 个整合包来源。")
     }
 
-    func refreshVolumes(onlyIfChanged: Bool = false, logIfEmpty: Bool = false) async {
+    func refreshVolumes(logIfEmpty: Bool = false) async {
         let scanned = await sdService.scanMountedVolumes()
-        let signature = scanned.map { "\($0.id)|\($0.hasEmuMMC)|\($0.hasNintendo)|\($0.hasAtmosphere)" }
-        if onlyIfChanged && signature == lastObservedVolumeSignature {
-            return
-        }
-        lastObservedVolumeSignature = signature
 
         let customVolumes = volumes.filter(\.isCustomFolder)
         var merged = scanned
@@ -417,7 +370,7 @@ final class AppViewModel: ObservableObject {
         }
 
         if !scanned.isEmpty || logIfEmpty {
-            appendLog(.info, "自动检测磁盘：发现 \(scanned.count) 个外置/FAT卷。")
+            appendLog(.info, "检测磁盘完成：发现 \(scanned.count) 个外置/FAT卷。")
         }
     }
 

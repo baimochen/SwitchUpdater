@@ -19,7 +19,7 @@ struct ContentView: View {
                 } label: {
                     Label("刷新磁盘", systemImage: "arrow.clockwise")
                 }
-                .help("手动重新扫描已挂载的 Switch SD 卡（后台也会持续自动检测）")
+                .help("手动扫描已挂载的 Switch SD 卡 (⌘R)")
 
                 if let vol = viewModel.selectedVolume, !vol.isCustomFolder {
                     Button {
@@ -129,13 +129,17 @@ private struct SidebarView: View {
 
             Section {
                 if viewModel.volumes.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("正在持续检测 SD 卡连接...")
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("未检测到外置 SD 卡")
                             .font(.callout)
                             .foregroundStyle(.secondary)
-                        Text("无需反复点击刷新")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        Button {
+                            Task { await viewModel.refreshVolumes(logIfEmpty: true) }
+                        } label: {
+                            Label("点击刷新检测", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
                     }
                     .padding(.vertical, 4)
                 } else {
@@ -285,7 +289,7 @@ private struct ConnectionGuideBox: View {
                     .foregroundStyle(.secondary)
             }
 
-            Label("程序持续检测连接，无需反复点击刷新。", systemImage: "dot.radiowaves.left.and.right")
+            Label("连接或插卡完成后，请点击「刷新磁盘 (⌘R)」手动检测。", systemImage: "arrow.clockwise.circle")
                 .font(.caption)
                 .foregroundStyle(.blue)
                 .padding(.top, 2)
@@ -392,9 +396,12 @@ private struct UpdateDetailView: View {
                 }
             } else {
                 HStack {
-                    Label("等待连接 Switch SD 卡...", systemImage: "sdcard")
+                    Label("尚未检测到 Switch SD 卡，接好后请点击刷新。", systemImage: "sdcard")
                         .foregroundStyle(.secondary)
                     Spacer()
+                    Button("刷新磁盘") {
+                        Task { await viewModel.refreshVolumes(logIfEmpty: true) }
+                    }
                     Button("手动选择目录...") {
                         viewModel.chooseCustomSDDirectory()
                     }
