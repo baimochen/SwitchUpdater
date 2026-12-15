@@ -330,15 +330,22 @@ struct SwitchUpdaterTests {
         #expect(fm.fileExists(atPath: sdURL.appendingPathComponent("atmosphere/contents/420000000007e51a/flags/boot2.flag.disabled").path))
     }
 
-    @Test("ThemeSourceStore initializes built-in Themezer and CHROMA sources")
-    func themeSourceStoreDefaults() throws {
+    @Test("ThemeSourceStore initializes built-in Themezer sources and ThemeService stages local .nxtheme/.zip")
+    func themeSourceStoreDefaultsAndLocalStage() async throws {
         let tempWorkspace = try makeTempWorkspace()
         defer { try? FileManager.default.removeItem(at: tempWorkspace) }
 
         let store = ThemeSourceStore(configDirectoryURL: tempWorkspace)
         let sources = try store.loadSources()
-        #expect(sources.count == 4)
+        #expect(sources.count == 5)
         #expect(sources.contains(where: { $0.kind == .themezerPopularPacks }))
-        #expect(sources.contains(where: { $0.id == "chroma-github-collection" }))
+        #expect(sources.contains(where: { $0.kind == .themezerTrendingPacks }))
+
+        let nxtheme = tempWorkspace.appendingPathComponent("MyCoolTheme.nxtheme")
+        try Data("nxtheme-bytes".utf8).write(to: nxtheme)
+
+        let staged = try await ThemeService().stageLocalTheme(from: nxtheme)
+        defer { try? FileManager.default.removeItem(at: staged) }
+        #expect(FileManager.default.fileExists(atPath: staged.appendingPathComponent("MyCoolTheme/MyCoolTheme.nxtheme").path))
     }
 }

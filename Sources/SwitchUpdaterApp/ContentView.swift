@@ -865,7 +865,7 @@ private struct ThemeCenterDetailView: View {
                 ContentUnavailableView {
                     Label("暂无加载主题", systemImage: "paintpalette")
                 } description: {
-                    Text("点击右上角「加载 / 刷新」从 Themezer 或 CHROMA 精选库获取 Switch 主题缩略图。")
+                    Text("点击右上角「搜索 / 刷新」从 Themezer 获取 Switch 主题缩略图，或直接拖入本地 .zip / .nxtheme 主题。")
                 } actions: {
                     Button("加载主题库") {
                         Task { await viewModel.fetchThemes(resetPage: true) }
@@ -874,19 +874,51 @@ private struct ThemeCenterDetailView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVGrid(columns: gridColumns, spacing: 14) {
-                        ForEach(viewModel.themeItems) { item in
-                            ThemeCardView(
-                                theme: item,
-                                isInstalling: viewModel.isInstallingTheme,
-                                hasVolume: viewModel.selectedVolume != nil,
-                                onPreview: { viewModel.selectedThemeForPreview = item },
-                                onInstallSD: { viewModel.installThemeToSDCard(item) }
-                            )
+                ZStack {
+                    ScrollView {
+                        LazyVGrid(columns: gridColumns, spacing: 14) {
+                            ForEach(viewModel.themeItems) { item in
+                                ThemeCardView(
+                                    theme: item,
+                                    isInstalling: viewModel.isInstallingTheme,
+                                    hasVolume: viewModel.selectedVolume != nil,
+                                    onPreview: { viewModel.selectedThemeForPreview = item },
+                                    onInstallSD: { viewModel.installThemeToSDCard(item) },
+                                    onInstallMTP: { viewModel.installThemeViaMTP(item) }
+                                )
+                            }
+                        }
+                        .padding(16)
+                    }
+
+                    if viewModel.themeDropTargeted {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, dash: [6]))
+                            .background(Color.accentColor.opacity(0.08))
+                            .padding(8)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .onDrop(of: [.fileURL], isTargeted: $viewModel.themeDropTargeted) { providers in
+                    var collected: [URL] = []
+                    let group = DispatchGroup()
+                    for provider in providers {
+                        group.enter()
+                        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                            defer { group.leave() }
+                            if let data = item as? Data,
+                               let url = URL(dataRepresentation: data, relativeTo: nil) {
+                                collected.append(url)
+                            }
                         }
                     }
-                    .padding(16)
+                    group.notify(queue: .main) {
+                        if !collected.isEmpty {
+                            let useMTP = viewModel.selectedVolume == nil
+                            viewModel.importLocalThemes(urls: collected, viaMTP: useMTP)
+                        }
+                    }
+                    return true
                 }
             }
         }
@@ -936,16 +968,41 @@ private struct ThemeCenterDetailView: View {
                 .buttonStyle(.borderedProminent)
             }
 
-            HStack(spacing: 10) {
-                Button {
-                    viewModel.installNXThemesInstallerToSD()
-                } label: {
-                    Label("部署 NXThemesInstaller.nro 到 SD 卡 /switch/", systemImage: "arrow.down.app.fill")
-                }
-                .disabled(viewModel.selectedVolume == nil || viewModel.isInstallingTheme)
+            HStack(spacing: 8) {
+                Menu {
+                    Button("安装 NXThemesInstaller.nro 到 SD 卡 /switch/") {
+                        viewModel.installNXThemesInstallerToSD()
+                    }
+                    .disabled(viewModel.selectedVolume == nil)
 
-                if viewModel.hasLocalNXThemesInstallerInDownloads {
-                    BadgePill(text: "~/Downloads 已就绪 NXThemesInstaller.nro", color: .green)
+                    Button("通过 MTP 一键部署 NXThemesInstaller.nro 到 /switch/") {
+                        viewModel.installNXThemesInstallerViaMTP()
+                    }
+                } label: {
+                    Label("部署 NXThemesInstaller", systemImage: "arrow.down.app.fill")
+                }
+                .disabled(viewModel.isInstallingTheme)
+
+                Menu {
+                    Button("导入本地主题到 SD 卡 /themes/...") {
+                        viewModel.chooseAndImportLocalThemes(viaMTP: false)
+                    }
+                    .disabled(viewModel.selectedVolume == nil)
+
+                    Button("导入本地主题并通过 MTP 上传到 /themes/...") {
+                        viewModel.chooseAndImportLocalThemes(viaMTP: true)
+                    }
+                } label: {
+                    Label("导入本地主题 (.zip / .nxtheme)", systemImage: "square.and.arrow.down")
+                }
+                .disabled(viewModel.isInstallingTheme)
+
+                if viewModel.mtpDevice != nil {
+                    BadgePill(text: "MTP 已连接", color: .green)
+                } else {
+                    Button("连接 MTP") {
+                        viewModel.connectMtp()
+                    }
                 }
 
                 Spacer()
@@ -999,6 +1056,7 @@ private struct ThemeCardView: View {
     let hasVolume: Bool
     let onPreview: () -> Void
     let onInstallSD: () -> Void
+    let onInstallMTP: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1059,11 +1117,14 @@ private struct ThemeCardView: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                Button("预览详情", action: onPreview)
+            HStack(spacing: 6) {
+                Button("预览", action: onPreview)
                     .controlSize(.small)
                 Spacer()
-                Button("安装到 SD 卡", action: onInstallSD)
+                Button("MTP 安装", action: onInstallMTP)
+                    .controlSize(.small)
+                    .disabled(isInstalling)
+                Button("装到 SD", action: onInstallSD)
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(!hasVolume || isInstalling)
@@ -1161,8 +1222,7 @@ private struct ThemePreviewSheet: View {
             HStack {
                 Button("关闭", role: .cancel, action: onClose)
                 Spacer()
-                Button("通过 MTP 传到 Switch /themes/", action: onInstallViaMTP)
-                    .disabled(!hasMTP)
+                Button(hasMTP ? "通过 MTP 传到 Switch /themes/" : "连接 MTP 并传到 /themes/", action: onInstallViaMTP)
                 Button("安装到 SD 卡 /themes/", action: onInstallToSD)
                     .buttonStyle(.borderedProminent)
                     .disabled(!hasVolume)

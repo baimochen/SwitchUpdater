@@ -2,7 +2,9 @@ import Foundation
 
 public enum ThemeSourceKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case themezerPopularPacks = "themezerPopularPacks"
+    case themezerTrendingPacks = "themezerTrendingPacks"
     case themezerLatestPacks = "themezerLatestPacks"
+    case themezerMostSavedPacks = "themezerMostSavedPacks"
     case themezerSingleThemes = "themezerSingleThemes"
     case themezerHexList = "themezerHexList"
     case directThemeArchive = "directThemeArchive"
@@ -144,8 +146,16 @@ public struct ThemeSourceStore: Sendable {
         ThemeSourceDefinition(
             id: "themezer-popular-packs",
             name: "Themezer 热门主题包",
-            description: "按下载量排序的完整 Switch 主题合集（包含主界面/锁屏/设置等全套页面）",
+            description: "按总下载量排序的完整 Switch 主题合集（包含主界面/锁屏/设置等全套页面）",
             kind: .themezerPopularPacks,
+            homepageURL: "https://themezer.net/switch/packs",
+            isBuiltIn: true
+        ),
+        ThemeSourceDefinition(
+            id: "themezer-trending-packs",
+            name: "Themezer 近期流行趋势",
+            description: "近期社区最火热的 Switch 主题合集",
+            kind: .themezerTrendingPacks,
             homepageURL: "https://themezer.net/switch/packs",
             isBuiltIn: true
         ),
@@ -158,20 +168,19 @@ public struct ThemeSourceStore: Sendable {
             isBuiltIn: true
         ),
         ThemeSourceDefinition(
+            id: "themezer-saved-packs",
+            name: "Themezer 最多收藏精选",
+            description: "社区高口碑收藏量最高的 Switch 主题合集",
+            kind: .themezerMostSavedPacks,
+            homepageURL: "https://themezer.net/switch/packs",
+            isBuiltIn: true
+        ),
+        ThemeSourceDefinition(
             id: "themezer-single-themes",
             name: "Themezer 单页主题库",
             description: "可按主界面、锁屏、系统设置等页面单独挑选主题",
             kind: .themezerSingleThemes,
             homepageURL: "https://themezer.net/switch/themes",
-            isBuiltIn: true
-        ),
-        ThemeSourceDefinition(
-            id: "chroma-github-collection",
-            name: "CHROMA 极简主题系列（GitHub 精选）",
-            description: "hunshikan/NXTheme-CHROMA 官方发布的 8 款高质感极简主题包（B&W/Terra/Aqua/Famicom 等）",
-            kind: .themezerHexList,
-            hexIds: ["682", "683", "684", "689", "685", "68e", "686", "687"],
-            homepageURL: "https://github.com/hunshikan/NXTheme-CHROMA",
             isBuiltIn: true
         )
     ]
@@ -201,10 +210,21 @@ public struct ThemeSourceStore: Sendable {
             return Self.builtInSources
         }
         let data = try Data(contentsOf: configFileURL)
-        let loaded = try JSONDecoder().decode([ThemeSourceDefinition].self, from: data)
+        var loaded = try JSONDecoder().decode([ThemeSourceDefinition].self, from: data)
+        // Migrate away from deprecated 3-digit hexId placeholder if present
+        loaded.removeAll { $0.id == "chroma-github-collection" && $0.isBuiltIn }
+        let existingIDs = Set(loaded.map(\.id))
+        var changed = false
+        for builtIn in Self.builtInSources where !existingIDs.contains(builtIn.id) {
+            loaded.append(builtIn)
+            changed = true
+        }
         if loaded.isEmpty {
-            try saveSources(Self.builtInSources)
-            return Self.builtInSources
+            loaded = Self.builtInSources
+            changed = true
+        }
+        if changed {
+            try? saveSources(loaded)
         }
         return loaded
     }
@@ -241,8 +261,12 @@ public struct ThemeService: Sendable {
         switch source.kind {
         case .themezerPopularPacks:
             return try await queryThemezerPacks(query: query, page: page, limit: limit, sort: "DOWNLOADS")
+        case .themezerTrendingPacks:
+            return try await queryThemezerPacks(query: query, page: page, limit: limit, sort: "TRENDING")
         case .themezerLatestPacks:
             return try await queryThemezerPacks(query: query, page: page, limit: limit, sort: "CREATED")
+        case .themezerMostSavedPacks:
+            return try await queryThemezerPacks(query: query, page: page, limit: limit, sort: "SAVES")
         case .themezerSingleThemes:
             return try await queryThemezerSingleThemes(query: query, page: page, limit: limit, target: targetFilter)
         case .themezerHexList:
@@ -330,17 +354,85 @@ public struct ThemeService: Sendable {
         return stagedRoot
     }
 
+    public func stageLocalTheme(from sourceURL: URL) async throws -> URL {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: sourceURL.path, isDirectory: &isDir) else {
+            throw SwitchUpdaterError.missingSource(sourceURL.path)
+        }
+
+        let stagedRoot = prepService.makeStagingDirectory(prefix: "local-theme")
+        try fm.createDirectory(at: stagedRoot, withIntermediateDirectories: true)
+
+        if isDir.boolValue {
+            let dest = stagedRoot.appendingPathComponent(sanitizeFileName(sourceURL.lastPathComponent), isDirectory: true)
+            try prepService.copyDirectoryCleanly(from: sourceURL, to: dest)
+            try await prepService.sanitizeDirectory(at: stagedRoot)
+            return stagedRoot
+        }
+
+        let ext = sourceURL.pathExtension.lowercased()
+        let baseName = sanitizeFileName(sourceURL.deletingPathExtension().lastPathComponent)
+
+        if ext == "nxtheme" {
+            let folder = stagedRoot.appendingPathComponent(baseName, isDirectory: true)
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            let data = try Data(contentsOf: sourceURL)
+            try data.write(to: folder.appendingPathComponent(sourceURL.lastPathComponent), options: .atomic)
+            try await prepService.sanitizeDirectory(at: stagedRoot)
+            return stagedRoot
+        }
+
+        if ext == "zip" {
+            let extractDir = stagedRoot.appendingPathComponent(baseName, isDirectory: true)
+            try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+            try await ProcessRunner.runChecked(
+                executable: "/usr/bin/unzip",
+                arguments: ["-qq", "-o", sourceURL.path, "-d", extractDir.path]
+            )
+            try await prepService.sanitizeDirectory(at: stagedRoot)
+            return stagedRoot
+        }
+
+        if ext == "7z" || ext == "rar" {
+            let extractDir = stagedRoot.appendingPathComponent(baseName, isDirectory: true)
+            try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+            let unarCandidates = ["/opt/homebrew/bin/unar", "/usr/local/bin/unar"]
+            if let unar = unarCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
+                try await ProcessRunner.runChecked(
+                    executable: unar,
+                    arguments: ["-q", "-f", "-o", extractDir.path, sourceURL.path]
+                )
+                try await prepService.sanitizeDirectory(at: stagedRoot)
+                return stagedRoot
+            }
+        }
+
+        try? fm.removeItem(at: stagedRoot)
+        throw SwitchUpdaterError.unsupportedArchive("本地主题支持 .nxtheme、.zip、.7z/.rar 或主题文件夹（收到 .\(ext)）。")
+    }
+
+    public func installLocalThemeToSDCard(from sourceURL: URL, volumeURL: URL) async throws -> URL {
+        try sdService.validateSafeTarget(volumeURL)
+        let stagedRoot = try await stageLocalTheme(from: sourceURL)
+        defer { try? FileManager.default.removeItem(at: stagedRoot) }
+        return try await copyStagedThemeFoldersToSD(stagedRoot: stagedRoot, volumeURL: volumeURL)
+    }
+
     public func installThemeToSDCard(_ theme: SwitchThemeItem, volumeURL: URL) async throws -> URL {
         try sdService.validateSafeTarget(volumeURL)
         let stagedRoot = try await downloadAndStageTheme(theme)
         defer { try? FileManager.default.removeItem(at: stagedRoot) }
+        return try await copyStagedThemeFoldersToSD(stagedRoot: stagedRoot, volumeURL: volumeURL)
+    }
 
+    private func copyStagedThemeFoldersToSD(stagedRoot: URL, volumeURL: URL) async throws -> URL {
         let themesRoot = volumeURL.appendingPathComponent("themes", isDirectory: true)
         try FileManager.default.createDirectory(at: themesRoot, withIntermediateDirectories: true)
 
         let entries = try FileManager.default.contentsOfDirectory(at: stagedRoot, includingPropertiesForKeys: nil)
         guard let folder = entries.first else {
-            throw SwitchUpdaterError.invalidCFWPackage("主题压缩包中未包含有效文件")
+            throw SwitchUpdaterError.invalidCFWPackage("主题包中未包含有效文件")
         }
 
         let dest = themesRoot.appendingPathComponent(folder.lastPathComponent, isDirectory: true)
@@ -404,9 +496,11 @@ public struct ThemeService: Sendable {
         limit: Int,
         sort: String
     ) async throws -> [SwitchThemeItem] {
+        let safePage = max(1, page)
+        let safeLimit = max(1, limit)
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let gql = """
-        query($page: Int!, $limit: Int!, $sort: ItemSort!, $query: String) {
+        query($page: PositiveInt!, $limit: PositiveInt!, $sort: ItemSort!, $query: String) {
           switch {
             packs(isNSFW: false, paginationArgs: { page: $page, limit: $limit }, sort: $sort, order: DESC, query: $query) {
               nodes {
@@ -432,8 +526,8 @@ public struct ThemeService: Sendable {
         }
         """
         var vars: [String: Any] = [
-            "page": page,
-            "limit": limit,
+            "page": safePage,
+            "limit": safeLimit,
             "sort": sort
         ]
         if !trimmedQuery.isEmpty {
@@ -490,9 +584,11 @@ public struct ThemeService: Sendable {
         limit: Int,
         target: SwitchThemeTargetFilter
     ) async throws -> [SwitchThemeItem] {
+        let safePage = max(1, page)
+        let safeLimit = max(1, limit)
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let gql = """
-        query($page: Int!, $limit: Int!, $query: String, $target: Target) {
+        query($page: PositiveInt!, $limit: PositiveInt!, $query: String, $target: Target) {
           switch {
             themes(isNSFW: false, paginationArgs: { page: $page, limit: $limit }, sort: DOWNLOADS, order: DESC, query: $query, target: $target) {
               nodes {
@@ -512,8 +608,8 @@ public struct ThemeService: Sendable {
         }
         """
         var vars: [String: Any] = [
-            "page": page,
-            "limit": limit
+            "page": safePage,
+            "limit": safeLimit
         ]
         if !trimmedQuery.isEmpty {
             vars["query"] = trimmedQuery
@@ -615,16 +711,17 @@ public struct ThemeService: Sendable {
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw SwitchUpdaterError.networkError("Themezer 请求失败（HTTP \(code)）")
+        guard let http = response as? HTTPURLResponse else {
+            throw SwitchUpdaterError.networkError("Themezer 无 HTTP 响应")
         }
 
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw SwitchUpdaterError.networkError("无法解析 Themezer 返回的 JSON")
+        let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+        if let errors = json?["errors"] as? [[String: Any]], let msg = errors.first?["message"] as? String {
+            throw SwitchUpdaterError.networkError("Themezer 错误（HTTP \(http.statusCode)）：\(msg)")
         }
-        if let errors = json["errors"] as? [[String: Any]], let msg = errors.first?["message"] as? String {
-            throw SwitchUpdaterError.networkError("Themezer GraphQL 错误：\(msg)")
+
+        guard (200...299).contains(http.statusCode), let json else {
+            throw SwitchUpdaterError.networkError("Themezer 请求失败（HTTP \(http.statusCode)）")
         }
         return json
     }

@@ -116,6 +116,7 @@ final class AppViewModel: ObservableObject {
     @Published var selectedThemeForPreview: SwitchThemeItem?
     @Published var showAddThemeSourceSheet = false
     @Published var themeStatusBanner: String?
+    @Published var themeDropTargeted = false
 
     // MCP Status
     @Published var mcpVerificationOutput: String?
@@ -1026,16 +1027,13 @@ final class AppViewModel: ObservableObject {
     }
 
     func installThemeViaMTP(_ theme: SwitchThemeItem) {
-        guard mtpDevice != nil, let sdStorage = mtpStorages.first(where: { !$0.isDBIVirtualInstallStorage }) ?? mtpStorages.first else {
-            presentError(SwitchUpdaterError.missingSource("请先在「DBI / MTP 文件管理」中连接 Switch MTP"))
-            return
-        }
         isInstallingTheme = true
-        themeStatusBanner = "正在下载主题并通过 MTP 传输到 Switch /themes/..."
+        themeStatusBanner = "正在通过 MTP 将主题「\(theme.name)」部署到 Switch /themes/..."
 
         Task {
             defer { isInstallingTheme = false }
             do {
+                let sdStorage = try await ensureConnectedMtpSDStorage()
                 let stagedRoot = try await themeService.downloadAndStageTheme(theme)
                 defer { try? FileManager.default.removeItem(at: stagedRoot) }
                 let folders = try FileManager.default.contentsOfDirectory(at: stagedRoot, includingPropertiesForKeys: nil)
@@ -1045,7 +1043,7 @@ final class AppViewModel: ObservableObject {
                     dest: "/themes",
                     isVirtualInstallStorage: false
                 ) { _ in }
-                let msg = "已通过 MTP 将主题「\(theme.name)」上传至 /themes/ 目录！"
+                let msg = "已通过 MTP 将主题「\(theme.name)」安装至 /themes/ 目录！"
                 themeStatusBanner = msg
                 appendLog(.success, msg)
             } catch {
@@ -1081,6 +1079,115 @@ final class AppViewModel: ObservableObject {
                 presentError(error)
             }
         }
+    }
+
+    func installNXThemesInstallerViaMTP() {
+        isInstallingTheme = true
+        themeStatusBanner = "正在通过 MTP 部署 NXThemesInstaller.nro 到 /switch/..."
+
+        Task {
+            defer { isInstallingTheme = false }
+            do {
+                let sdStorage = try await ensureConnectedMtpSDStorage()
+                let mirror = githubMirrorPrefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "https://ghfast.top/"
+                    : githubMirrorPrefix
+                let nroURL = try await themeService.resolveOrDownloadNXThemesInstaller(mirrorPrefix: mirror)
+                try await mtpService.upload(
+                    storageId: sdStorage.id,
+                    sources: [nroURL.path],
+                    dest: "/switch",
+                    isVirtualInstallStorage: false
+                ) { _ in }
+                let msg = "已通过 MTP 一键部署 NXThemesInstaller.nro 到 Switch /switch/ 目录！"
+                themeStatusBanner = msg
+                appendLog(.success, msg)
+            } catch {
+                themeStatusBanner = nil
+                presentError(error)
+            }
+        }
+    }
+
+    func chooseAndImportLocalThemes(viaMTP: Bool) {
+        let panel = NSOpenPanel()
+        panel.title = viaMTP ? "导入本地主题并通过 MTP 上传到 /themes/" : "导入本地主题到 SD 卡 /themes/"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        importLocalThemes(urls: panel.urls, viaMTP: viaMTP)
+    }
+
+    func importLocalThemes(urls: [URL], viaMTP: Bool) {
+        let cleanURLs = urls.filter { !MtpService.isMacJunkPath($0) }
+        guard !cleanURLs.isEmpty else { return }
+
+        if !viaMTP, selectedVolume == nil {
+            presentError(SwitchUpdaterError.missingSource("未检测到 SD 卡；请先插卡刷新，或使用「导入主题 → MTP」直接上传。"))
+            return
+        }
+
+        isInstallingTheme = true
+        themeStatusBanner = viaMTP
+            ? "正在解析并清理本地主题，准备通过 MTP 上传 \(cleanURLs.count) 项..."
+            : "正在解析并导入本地主题 \(cleanURLs.count) 项到 SD 卡 /themes/..."
+
+        Task {
+            defer { isInstallingTheme = false }
+            do {
+                if viaMTP {
+                    let sdStorage = try await ensureConnectedMtpSDStorage()
+                    var stagedDirs: [URL] = []
+                    defer {
+                        for d in stagedDirs { try? FileManager.default.removeItem(at: d) }
+                    }
+                    var uploadSources: [String] = []
+                    for url in cleanURLs {
+                        let staged = try await themeService.stageLocalTheme(from: url)
+                        stagedDirs.append(staged)
+                        let children = try FileManager.default.contentsOfDirectory(at: staged, includingPropertiesForKeys: nil)
+                        uploadSources.append(contentsOf: children.map(\.path))
+                    }
+                    try await mtpService.upload(
+                        storageId: sdStorage.id,
+                        sources: uploadSources,
+                        dest: "/themes",
+                        isVirtualInstallStorage: false
+                    ) { _ in }
+                    let msg = "已通过 MTP 导入 \(cleanURLs.count) 个本地主题到 Switch /themes/！"
+                    themeStatusBanner = msg
+                    appendLog(.success, msg)
+                } else if let volume = selectedVolume {
+                    for url in cleanURLs {
+                        _ = try await themeService.installLocalThemeToSDCard(from: url, volumeURL: volume.url)
+                    }
+                    let msg = "已导入 \(cleanURLs.count) 个本地主题到 \(volume.url.appendingPathComponent("themes").path)！"
+                    themeStatusBanner = msg
+                    appendLog(.success, msg)
+                }
+            } catch {
+                themeStatusBanner = nil
+                presentError(error)
+            }
+        }
+    }
+
+    private func ensureConnectedMtpSDStorage() async throws -> MtpStorageItem {
+        if mtpDevice == nil {
+            await scanUSBConflicts()
+            let (device, storages) = try await mtpService.connect()
+            mtpDevice = device
+            mtpStorages = storages
+            selectedMtpStorageID = storages.first?.id
+            mtpStatusMessage = "已连接：\(device.displayTitle)"
+            appendLog(.success, "MTP 已自动连接：\(device.displayTitle)")
+        }
+        guard let sdStorage = mtpStorages.first(where: { !$0.isDBIVirtualInstallStorage }) ?? mtpStorages.first else {
+            throw SwitchUpdaterError.missingSource("MTP 设备未暴露可用 SD 存储分区，请确认 Switch 已在 DBI 中开启 Run MTP responder。")
+        }
+        return sdStorage
     }
 
     // MARK: - MCP Diagnostics
